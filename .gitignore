@@ -21,6 +21,7 @@ config/
 
 # Temporary
 .tmp/
+OldVersions/
 
 # Logs
 logs/
