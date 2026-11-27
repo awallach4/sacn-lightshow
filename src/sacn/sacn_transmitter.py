@@ -261,6 +261,17 @@ def play(args: argparse.Namespace) -> None:
     except ImportError as exc:
         raise RuntimeError("Install the sACN package with: python -m pip install sacn") from exc
 
+    def _load_config():
+        if CONFIG_FILE.exists():
+            try:
+                with open(CONFIG_FILE, "r") as f:
+                    return json.load(f)
+            except Exception as e:
+                log.warning(f"[INIT] Failed to read {CONFIG_FILE}: {e}")
+    
+    config = _load_config()
+    net_cfg = config.get("system", {}).get("network", {})
+
     path = Path(args.file)
     info, frames = load_frames(path)  # decode ONCE, before anything is time-critical
     if info.step_ms <= 0:
@@ -277,7 +288,7 @@ def play(args: argparse.Namespace) -> None:
     # The sACN sender thread only transmits on its own fps tick, so run it faster than
     # the frame rate to keep the data-to-wire latency (and jitter) small.
     sender_fps = min(120, max(30, 2 * round(1000 / info.step_ms)))
-    sender = sacn.sACNsender(source_name=args.source_name, fps=sender_fps)
+    sender = sacn.sACNsender(source_name=args.source_name, fps=sender_fps, bind_address=net_cfg.get("bind_address", "10.101.1.1"))
     active_universes: set[int] = set()
     log.info(f"FSEQ v{info.version}: {total} frames, {info.channel_count} packed channels, "
           f"{info.step_ms} ms/frame; sparse ranges: {info.ranges}")

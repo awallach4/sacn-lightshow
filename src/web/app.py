@@ -468,7 +468,18 @@ def upload_show_files():
 #                               Console Backend                               #
 ###############################################################################
 
-sacn_sender = sacn.sACNsender(source_name="Web Console", fps=30)
+def _load_config():
+    if CONFIG_FILE.exists():
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                return json.load(f)
+        except Exception as e:
+            log.warning(f"[INIT] Failed to read {CONFIG_FILE}: {e}")
+
+config = _load_config()
+net_cfg = config.get("system", {}).get("network", {})
+
+sacn_sender = sacn.sACNsender(source_name="Web Console", fps=30, bind_address=net_cfg.get("bind_address", "10.101.1.1"))
 sacn_sender.start()
 
 active_universes = set()

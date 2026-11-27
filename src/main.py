@@ -345,7 +345,7 @@ class InitializerNode:
         self.log.info(f"[INIT] Releasing sACN Universes {target_universes} (Priority {priority}, Blackout)...")
         try:
             import sacn
-            sender = sacn.sACNsender(source_name="Initializer_Blackout")
+            sender = sacn.sACNsender(source_name="Initializer_Blackout", bind_address=net_cfg.get("bind_address", "10.101.1.1"))
             sender.start()
 
             for u_id in target_universes:
@@ -380,7 +380,7 @@ class InitializerNode:
         def _panic_loop():
             try:
                 import sacn
-                sender = sacn.sACNsender(source_name="PANIC")
+                sender = sacn.sACNsender(source_name="PANIC", bind_address=net_cfg.get("bind_address", "10.101.1.1"))
                 sender.start()
 
                 # Activate output and assign scaled DMX payload for each patched universe
@@ -427,7 +427,7 @@ class InitializerNode:
         def _on_loop():
             try:
                 import sacn
-                sender = sacn.sACNsender(source_name="Initializer_AllON")
+                sender = sacn.sACNsender(source_name="Initializer_AllON", bind_address=net_cfg.get("bind_address", "10.101.1.1"))
                 sender.start()
 
                 # Activate output and assign scaled DMX payload for each patched universe
