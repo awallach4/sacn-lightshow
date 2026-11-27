@@ -268,6 +268,7 @@ def play(args: argparse.Namespace) -> None:
                     return json.load(f)
             except Exception as e:
                 log.warning(f"[INIT] Failed to read {CONFIG_FILE}: {e}")
+        return {}
     
     config = _load_config()
     net_cfg = config.get("system", {}).get("network", {})
@@ -288,7 +289,7 @@ def play(args: argparse.Namespace) -> None:
     # The sACN sender thread only transmits on its own fps tick, so run it faster than
     # the frame rate to keep the data-to-wire latency (and jitter) small.
     sender_fps = min(120, max(30, 2 * round(1000 / info.step_ms)))
-    sender = sacn.sACNsender(source_name=args.source_name, fps=sender_fps, bind_address=net_cfg.get("bind_address", "10.101.1.1"))
+    sender = sacn.sACNsender(source_name=args.source_name, fps=sender_fps, bind_address=net_cfg.get("bind_address", "10.101.1.10"))
     active_universes: set[int] = set()
     log.info(f"FSEQ v{info.version}: {total} frames, {info.channel_count} packed channels, "
           f"{info.step_ms} ms/frame; sparse ranges: {info.ranges}")

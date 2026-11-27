@@ -3,15 +3,16 @@ from pathlib import Path
 import ssl
 
 IMPORT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = IMPORT_ROOT.parent
 
 if str(IMPORT_ROOT) not in sys.path:
     sys.path.insert(0, str(IMPORT_ROOT))
 
 from logger_setup import get_node_logger
 
-CONFIG_FILE = Path("config/main_config.json")
-CERT_PATH = Path("config/jobber.tail7de9f9.ts.net.crt")
-KEY_PATH = Path("config/jobber.tail7de9f9.ts.net.key")
+CONFIG_FILE = PROJECT_ROOT / "config" / "main_config.json"
+CERT_PATH = PROJECT_ROOT / "config" / "jobber.tail7de9f9.ts.net.crt"
+KEY_PATH = PROJECT_ROOT / "config" / "jobber.tail7de9f9.ts.net.key"
 
 def load_log_level() -> str:
     try:
@@ -64,7 +65,6 @@ except ImportError as _exc:
     _fatal_import(_exc)
 
 # Resolve base directories
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 
 # Windows IPC fallback path vs Linux /dev/shm shared memory
@@ -475,11 +475,12 @@ def _load_config():
                 return json.load(f)
         except Exception as e:
             log.warning(f"[INIT] Failed to read {CONFIG_FILE}: {e}")
+    return {}
 
 config = _load_config()
 net_cfg = config.get("system", {}).get("network", {})
 
-sacn_sender = sacn.sACNsender(source_name="Web Console", fps=30, bind_address=net_cfg.get("bind_address", "10.101.1.1"))
+sacn_sender = sacn.sACNsender(source_name="Web Console", fps=30, bind_address=net_cfg.get("bind_address", "10.101.1.10"))
 sacn_sender.start()
 
 active_universes = set()

@@ -167,7 +167,7 @@ def notify_current_track(now_playing: str, next_up: str):
 # EMERGENCY PANIC & HARDWARE SAFETY
 # ==============================================================================
 
-def send_sacn_blackout(universe=11, priority=100, addr="10.101.1.1"):
+def send_sacn_blackout(universe=11, priority=100, addr="10.101.1.10"):
     """Sends a zero-value sACN blackout frame directly to the network."""
     try:
         import sacn
@@ -495,7 +495,7 @@ def graceful_shutdown():
     net_cfg = sys_config.get("network", {})
     universe = net_cfg.get("sacn_universe", 1)
     priority = net_cfg.get("priority_normal", 100)
-    send_sacn_blackout(universe=universe, priority=priority, addr=net_cfg.get("bind_address", "10.101.1.1"))
+    send_sacn_blackout(universe=universe, priority=priority, addr=net_cfg.get("bind_address", "10.101.1.10"))
 
     log.info("[SHOW] Show engine stopped cleanly. Exiting with status 0.")
 

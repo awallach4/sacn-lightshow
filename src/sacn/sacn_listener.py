@@ -316,12 +316,13 @@ def main():
                     return json.load(f)
             except Exception as e:
                 log.warning(f"[INIT] Failed to read {CONFIG_FILE}: {e}")
+        return {}
 
     config = _load_config()
     net_cfg = config.get("system", {}).get("network", {})
     chip = open_gpio_chip(0)
     drivers = create_drivers(chip, patch_map)
-    receiver = sacn.sACNreceiver(bind_address=net_cfg.get("bind_address", "10.101.1.1"))
+    receiver = sacn.sACNreceiver(bind_address=net_cfg.get("bind_address", "10.101.1.10"))
     joined_universes = []
 
     # Register one packet callback for every universe containing GPIO channels.
