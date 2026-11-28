@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import signal
 import socket
 import struct
 import sys
@@ -10,26 +11,36 @@ import threading
 import time
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_FILE = Path("config/main_config.json")
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+SRC_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = SRC_DIR.parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 from logger_setup import get_node_logger, setup_global_exception_handler
 
 
-def load_log_level() -> str:
+def resolve_config_path() -> Path:
+    cwd_cfg = Path("config/main_config.json")
+    if cwd_cfg.exists():
+        return cwd_cfg
+    return PROJECT_ROOT / "config" / "main_config.json"
+
+
+CONFIG_FILE = resolve_config_path()
+
+
+def load_config() -> dict:
     try:
         if CONFIG_FILE.exists():
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f).get("log_level", "INFO")
+                return json.load(f)
     except Exception:
         pass
-    return "INFO"
+    return {}
 
 
 # Initialize node logger
-log = get_node_logger("sacn_listener", load_log_level())
+log = get_node_logger("sacn_listener", load_config().get("log_level", "INFO"))
 setup_global_exception_handler(log)
 
 # Dynamic HAL import: Use lgpio on Linux/Raspberry Pi; fallback to dummy mock on non-Linux
@@ -79,6 +90,11 @@ def open_gpio_chip(chip_num: int = 0):
 def read_patch(patch_arg: str) -> dict:
     """Load a patch file or JSON string."""
     patch_path = Path(patch_arg)
+    if not patch_path.is_absolute() and not patch_path.exists():
+        alt_path = PROJECT_ROOT / patch_arg
+        if alt_path.exists():
+            patch_path = alt_path
+
     try:
         if patch_path.is_file():
             with patch_path.open("r", encoding="utf-8") as patch_file:
@@ -118,7 +134,6 @@ def parse_patch(patch_arg: str, default_nondim: bool = False) -> dict:
 
         channels = {}
         for device_id, device in devices.items():
-            # This receiver intentionally ignores every non-GPIO device.
             if not isinstance(device, dict) or str(device.get("type", "")).upper() != "GPIO":
                 continue
 
@@ -180,7 +195,6 @@ def parse_patch(patch_arg: str, default_nondim: bool = False) -> dict:
     if not result:
         raise ValueError("No GPIO parameters were found in any patched universe.")
 
-    # A physical GPIO pin cannot independently represent multiple patched channels.
     pin_owners = {}
     for universe, channels in result.items():
         for address, config in channels.items():
@@ -222,21 +236,19 @@ def create_drivers(chip, patch_map: dict) -> dict:
             for address, config in channels.items():
                 pin = config["pin"]
 
-                # Claim pin as output, initialized to LOW (0)
                 if IS_LINUX and lgpio is not None:
                     lgpio.gpio_claim_output(chip, pin, 0)
                 else:
                     chip.gpio_claim_output(pin, 0)
 
                 if config["nondim"]:
-                    driver = {"type": "nondim", "pin": pin}
+                    driver = {"type": "nondim", "pin": pin, "last_out": 0}
                 else:
-                    # Initialize 100Hz PWM at 0.0% duty cycle
                     if IS_LINUX and lgpio is not None:
                         lgpio.tx_pwm(chip, pin, 100, 0.0)
                     else:
                         chip.tx_pwm(pin, 100, 0.0)
-                    driver = {"type": "pwm", "pin": pin}
+                    driver = {"type": "pwm", "pin": pin, "last_out": 0.0}
 
                 drivers[universe][address] = driver
     except Exception as exc:
@@ -255,11 +267,13 @@ def set_universe_off(chip, universe_drivers: dict):
                 lgpio.gpio_write(chip, pin, 0)
             else:
                 chip.gpio_write(pin, 0)
+            driver["last_out"] = 0
         else:
             if IS_LINUX and lgpio is not None:
                 lgpio.tx_pwm(chip, pin, 100, 0.0)
             else:
                 chip.tx_pwm(pin, 100, 0.0)
+            driver["last_out"] = 0.0
 
 
 def cleanup_drivers(chip, drivers: dict):
@@ -279,54 +293,77 @@ E131_PORT = 5568
 E131_PACKET_IDENTIFIER = b"ASC-E1.17\x00\x00\x00"
 
 
+def _is_sequence_newer(seq: int, last_seq: int) -> bool:
+    """ANSI E1.31-2018 §6.7.2 sequence number ordering check (8-bit wrap-around)."""
+    diff = (seq - last_seq) & 0xFF
+    if diff == 0:
+        return False
+    # Accept forward progression up to +127, or large backwards jumps (> 235) indicating sender restart
+    return diff < 128 or diff > 235
+
+
 def parse_e131_packet(data: bytes):
-    """Parse raw E1.31 UDP payload into (universe, cid, priority, terminated, dmx_data) or None."""
+    """Parse raw E1.31 UDP payload into (universe, cid, priority, seq, terminated, dmx_data) or None."""
     if len(data) < 126:
         return None
     if data[4:16] != E131_PACKET_IDENTIFIER:
         return None
-    # Root vector 0x00000004 (E1.31 Data Packet) and Framing vector 0x00000002
     if data[18:22] != b"\x00\x00\x00\x04" or data[40:44] != b"\x00\x00\x00\x02":
         return None
-    # Start code 0x00 (standard DMX512 levels; ignore RDM/alternate start codes)
     if data[125] != 0x00:
         return None
 
     cid = data[22:38]
     priority = data[108]
+    seq = data[111]
     options = data[112]
     if options & 0x80:  # Ignore Preview_Data frames
         return None
     terminated = bool(options & 0x40)
     universe = struct.unpack("!H", data[113:115])[0]
     dmx_data = data[126:]
-    return universe, cid, priority, terminated, dmx_data
+    return universe, cid, priority, seq, terminated, dmx_data
 
 
 class UniverseMerger:
-    """Per-universe, per-CID priority-aware HTP merger with E1.31 stream_terminated and timeout handling."""
+    """Per-universe, per-CID priority-aware HTP merger with E1.31 sequence, termination, and timeout handling."""
 
     def __init__(self, chip, drivers: dict):
         self.chip = chip
-        self.drivers = drivers  # {universe: {address: driver}}
+        self.drivers = drivers
         self._lock = threading.Lock()
-        # {universe: {cid_bytes: {"last_seen": float, "priority": int, "dmx": bytes}}}
+        # {universe: {cid_bytes: {"last_seen": float, "priority": int, "seq": int, "dmx": bytes}}}
         self._sources = {u: {} for u in drivers}
         self._timed_out = {u: True for u in drivers}
 
-    def handle_frame(self, universe: int, cid: bytes, priority: int, terminated: bool, dmx_data: bytes) -> None:
+    def handle_frame(
+        self,
+        universe: int,
+        cid: bytes,
+        priority: int,
+        seq: int,
+        terminated: bool,
+        dmx_data: bytes,
+    ) -> None:
         if universe not in self.drivers:
             return
 
         now = time.monotonic()
         with self._lock:
             u_sources = self._sources[universe]
+            existing = u_sources.get(cid)
+            if existing is not None and not _is_sequence_newer(seq, existing["seq"]):
+                # Ignore duplicate or out-of-order frame (unless it's a repeated stream_terminated)
+                if not terminated:
+                    return
+
             if terminated:
                 u_sources.pop(cid, None)
             else:
                 u_sources[cid] = {
                     "last_seen": now,
                     "priority": priority,
+                    "seq": seq,
                     "dmx": dmx_data,
                 }
                 self._timed_out[universe] = False
@@ -359,7 +396,6 @@ class UniverseMerger:
                 set_universe_off(self.chip, universe_drivers)
             return
 
-        # E1.31 arbitration: HTP merge only across sources at the highest active priority
         max_priority = max(entry["priority"] for entry in u_sources.values())
         active_buffers = [
             entry["dmx"] for entry in u_sources.values()
@@ -376,16 +412,20 @@ class UniverseMerger:
             pin = driver["pin"]
             if driver["type"] == "nondim":
                 state = 1 if level >= 128 else 0
-                if IS_LINUX and lgpio is not None:
-                    lgpio.gpio_write(self.chip, pin, state)
-                else:
-                    self.chip.gpio_write(pin, state)
+                if state != driver["last_out"]:
+                    if IS_LINUX and lgpio is not None:
+                        lgpio.gpio_write(self.chip, pin, state)
+                    else:
+                        self.chip.gpio_write(pin, state)
+                    driver["last_out"] = state
             else:
-                duty_cycle = (level / 255.0) * 100.0
-                if IS_LINUX and lgpio is not None:
-                    lgpio.tx_pwm(self.chip, pin, 100, duty_cycle)
-                else:
-                    self.chip.tx_pwm(pin, 100, duty_cycle)
+                duty_cycle = round((level / 255.0) * 100.0, 2)
+                if duty_cycle != driver["last_out"]:
+                    if IS_LINUX and lgpio is not None:
+                        lgpio.tx_pwm(self.chip, pin, 100, duty_cycle)
+                    else:
+                        self.chip.tx_pwm(pin, 100, duty_cycle)
+                    driver["last_out"] = duty_cycle
 
 
 def open_sacn_socket(universes, bind_ip: str):
@@ -398,7 +438,6 @@ def open_sacn_socket(universes, bind_ip: str):
         except OSError:
             pass
 
-    # Linux requires binding 0.0.0.0 to receive multicast; Windows requires binding the interface IP
     listen_addr = "0.0.0.0" if IS_LINUX else bind_ip
     sock.bind((listen_addr, E131_PORT))
     sock.settimeout(0.25)
@@ -421,16 +460,13 @@ def main():
     except ValueError as exc:
         raise SystemExit(f"[Error] {exc}") from exc
 
-    def _load_config():
-        if CONFIG_FILE.exists():
-            try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                log.warning(f"[INIT] Failed to read {CONFIG_FILE}: {e}")
-        return {}
+    def _sig_handler(signum, frame):
+        raise SystemExit(0)
 
-    config = _load_config()
+    signal.signal(signal.SIGINT, _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
+    config = load_config()
     net_cfg = config.get("system", {}).get("network", {})
     bind_ip = net_cfg.get("bind_address", "10.101.1.10")
 
@@ -446,11 +482,11 @@ def main():
         for universe in sorted(patch_map):
             channels = patch_map[universe]
             log.info(f"  Universe {universe}:")
-            for address, config in sorted(channels.items()):
-                mode = "NON-DIM" if config["nondim"] else "PWM"
+            for address, cfg in sorted(channels.items()):
+                mode = "NON-DIM" if cfg["nondim"] else "PWM"
                 log.info(
-                    f"    DMX {address:3d} -> BCM {config['pin']:2d} "
-                    f"[{mode}] {config['device_label']}"
+                    f"    DMX {address:3d} -> BCM {cfg['pin']:2d} "
+                    f"[{mode}] {cfg['device_label']}"
                 )
 
         while True:
@@ -458,16 +494,16 @@ def main():
                 data, _addr = sock.recvfrom(2048)
                 parsed = parse_e131_packet(data)
                 if parsed is not None:
-                    universe, cid, priority, terminated, dmx_data = parsed
-                    merger.handle_frame(universe, cid, priority, terminated, dmx_data)
+                    universe, cid, priority, seq, terminated, dmx_data = parsed
+                    merger.handle_frame(universe, cid, priority, seq, terminated, dmx_data)
             except socket.timeout:
                 pass
             except Exception:
                 log.exception("[sACN] Error processing incoming UDP packet")
 
             merger.check_timeouts()
-    except KeyboardInterrupt:
-        log.info("\nShutting down sACN GPIO listener...")
+    except SystemExit:
+        log.info("Shutting down sACN GPIO listener...")
     finally:
         try:
             if sock is not None:
