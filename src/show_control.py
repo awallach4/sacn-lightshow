@@ -171,7 +171,7 @@ def send_sacn_blackout(universe=11, priority=100, addr="10.101.1.10"):
     """Sends a zero-value sACN blackout frame directly to the network."""
     try:
         import sacn
-        sender = sacn.sACNsender(source_name="ShowControl_InterTrack", bind_address=addr)
+        sender = sacn.sACNsender(source_name="ShowControl_InterTrack", bind_address=addr, bind_port=0)
         sender.start()
         sender.activate_output(universe)
         sender[universe].priority = priority

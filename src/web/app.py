@@ -480,7 +480,7 @@ def _load_config():
 config = _load_config()
 net_cfg = config.get("system", {}).get("network", {})
 
-sacn_sender = sacn.sACNsender(source_name="Web Console", fps=30, bind_address=net_cfg.get("bind_address", "10.101.1.10"))
+sacn_sender = sacn.sACNsender(source_name="Web Console", fps=30, bind_address=net_cfg.get("bind_address", "10.101.1.10"), bind_port=0)
 sacn_sender.start()
 
 active_universes = set()
