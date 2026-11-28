@@ -310,6 +310,31 @@ def _leave_universe_on_interface(receiver, handle):
         receiver.leave_multicast(payload)
 
 SOURCE_TIMEOUT_S = 3.0  # E1.31 specifies 2.5s network data loss timeout; 3.0s safely covers 1Hz keep-alives
+E131_PORT = 5568
+E131_PACKET_IDENTIFIER = b"ASC-E1.17\x00\x00\x00"
+
+
+def parse_e131_packet(data: bytes):
+    """Parse raw E1.31 UDP payload into (universe, cid, terminated, dmx_data) or None."""
+    if len(data) < 126:
+        return None
+    if data[4:16] != E131_PACKET_IDENTIFIER:
+        return None
+    # Root vector 0x00000004 (E1.31 Data Packet) and Framing vector 0x00000002
+    if data[18:22] != b"\x00\x00\x00\x04" or data[40:44] != b"\x00\x00\x00\x02":
+        return None
+    # Start code 0x00 (standard DMX512 levels; ignore RDM/alternate start codes)
+    if data[125] != 0x00:
+        return None
+
+    cid = data[22:38]
+    options = data[112]
+    if options & 0x80:  # Ignore Preview_Data frames
+        return None
+    terminated = bool(options & 0x40)
+    universe = struct.unpack("!H", data[113:115])[0]
+    dmx_data = data[126:]
+    return universe, cid, terminated, dmx_data
 
 
 class UniverseMerger:
@@ -319,18 +344,15 @@ class UniverseMerger:
         self.chip = chip
         self.drivers = drivers  # {universe: {address: driver}}
         self._lock = threading.Lock()
-        # {universe: {cid_bytes: {"last_seen": float, "dmx": tuple[int, ...]}}}
+        # {universe: {cid_bytes: {"last_seen": float, "dmx": bytes}}}
         self._sources = {u: {} for u in drivers}
         self._timed_out = {u: True for u in drivers}
 
-    def handle_packet(self, universe: int, packet) -> None:
+    def handle_frame(self, universe: int, cid: bytes, terminated: bool, dmx_data: bytes) -> None:
         if universe not in self.drivers:
             return
 
-        cid = bytes(getattr(packet, "cid", b""))
-        terminated = bool(getattr(packet, "streamTerminated", False))
         now = time.monotonic()
-
         with self._lock:
             u_sources = self._sources[universe]
             if terminated:
@@ -338,11 +360,11 @@ class UniverseMerger:
             else:
                 u_sources[cid] = {
                     "last_seen": now,
-                    "dmx": tuple(packet.dmxData),
+                    "dmx": dmx_data,
                 }
                 self._timed_out[universe] = False
 
-            self._apply_htp_locked(universe, now)
+            self._apply_htp_locked(universe)
 
     def check_timeouts(self) -> None:
         now = time.monotonic()
@@ -357,9 +379,9 @@ class UniverseMerger:
                     u_sources.pop(cid, None)
 
                 if expired:
-                    self._apply_htp_locked(universe, now)
+                    self._apply_htp_locked(universe)
 
-    def _apply_htp_locked(self, universe: int, now: float) -> None:
+    def _apply_htp_locked(self, universe: int) -> None:
         u_sources = self._sources[universe]
         universe_drivers = self.drivers[universe]
 
@@ -392,6 +414,32 @@ class UniverseMerger:
                 else:
                     self.chip.tx_pwm(pin, 100, duty_cycle)
 
+
+def open_sacn_socket(universes, bind_ip: str):
+    """Bind UDP 5568 and pin multicast group membership for each universe to bind_ip."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+
+    # Linux requires binding 0.0.0.0 to receive multicast; Windows requires binding the interface IP
+    listen_addr = "0.0.0.0" if IS_LINUX else bind_ip
+    sock.bind((listen_addr, E131_PORT))
+    sock.settimeout(0.25)
+
+    memberships = []
+    for universe in sorted(universes):
+        mcast_ip = f"239.255.{(universe >> 8) & 0xFF}.{universe & 0xFF}"
+        iface_bytes = socket.inet_aton(bind_ip) if (bind_ip and bind_ip != "0.0.0.0") else socket.inet_aton("0.0.0.0")
+        mreq = socket.inet_aton(mcast_ip) + iface_bytes
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        memberships.append(mreq)
+
+    return sock, memberships
+
 def main():
     args = parse_args()
     try:
@@ -414,28 +462,10 @@ def main():
 
     chip = open_gpio_chip(0)
     drivers = create_drivers(chip, patch_map)
-    receiver = sacn.sACNreceiver(bind_address=bind_ip)
-    joined_universes = []
-
-    # Register one packet callback for every universe containing GPIO channels.
-    merger = UniverseMerger(chip, patch_map_drivers := drivers)
-
-    for universe in drivers:
-        def _make_handler(u):
-            def _on_packet(packet):
-                try:
-                    merger.handle_packet(u, packet)
-                except Exception:
-                    log.exception(f"[sACN] Error processing packet on Universe {u}")
-            return _on_packet
-        receiver.listen_on("universe", universe=universe)(_make_handler(universe))
+    merger = UniverseMerger(chip, drivers)
+    sock, memberships = open_sacn_socket(drivers.keys(), bind_ip)
 
     try:
-        receiver.start()
-        for universe in sorted(drivers):
-            handle = _join_universe_on_interface(receiver, universe, bind_ip)
-            joined_universes.append(handle)
-
         log.info("sACN GPIO listener active on patched universes:")
         for universe in sorted(patch_map):
             channels = patch_map[universe]
@@ -448,18 +478,28 @@ def main():
                 )
 
         while True:
-            time.sleep(0.25)
+            try:
+                data, _addr = sock.recvfrom(2048)
+                parsed = parse_e131_packet(data)
+                if parsed is not None:
+                    universe, cid, terminated, dmx_data = parsed
+                    merger.handle_frame(universe, cid, terminated, dmx_data)
+            except socket.timeout:
+                pass
+            except Exception:
+                log.exception("[sACN] Error processing incoming UDP packet")
+
             merger.check_timeouts()
     except KeyboardInterrupt:
         log.info("\nShutting down sACN GPIO listener...")
     finally:
         try:
-            for handle in joined_universes:
+            for mreq in memberships:
                 try:
-                    _leave_universe_on_interface(receiver, handle)
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
                 except Exception:
                     pass
-            receiver.stop()
+            sock.close()
         finally:
             cleanup_drivers(chip, drivers)
         log.info("sACN GPIO listener stopped.")
