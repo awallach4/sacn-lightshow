@@ -80,7 +80,8 @@ def load_log_level() -> str:
     try:
         if Path(DEFAULT_MAIN_CONFIG).exists():
             with open(Path(DEFAULT_MAIN_CONFIG), "r", encoding="utf-8") as f:
-                return json.load(f).get("log_level", "INFO")
+                cfg = json.load(f)
+                return cfg.get("system", {}).get("log_level") or cfg.get("log_level", "INFO")
     except Exception:
         pass
     return "INFO"
@@ -167,16 +168,16 @@ def notify_current_track(now_playing: str, next_up: str):
 # EMERGENCY PANIC & HARDWARE SAFETY
 # ==============================================================================
 
-def send_sacn_blackout(universe=11, priority=100, addr="10.101.1.10"):
+def send_sacn_blackout(universe=1, priority=100, addr="10.101.1.10"):
     """Sends a zero-value sACN blackout frame directly to the network."""
     try:
         import sacn
-        sender = sacn.sACNsender(source_name="ShowControl_InterTrack", bind_address=addr, bind_port=0)
+        sender = sacn.sACNsender(source_name="ShowControl_InterTrack", fps=30, bind_address=addr, bind_port=0)
         sender.start()
         sender.activate_output(universe)
         sender[universe].priority = priority
         sender[universe].dmx_data = (0,) * 512
-        time.sleep(0.05)
+        time.sleep(0.1)
         sender.deactivate_output(universe)
         sender.stop()
     except Exception as e:
@@ -271,6 +272,8 @@ def check_track_lengths(audio_path, sequence_path):
     try:
         with open(sequence_path, "rb") as f:
             hdr = f.read(32)
+        if len(hdr) < 20 or hdr[:4] not in (b"PSEQ", b"FSEQ") or hdr[18] == 0:
+            return None, None
         frames = struct.unpack_from("<I", hdr, 14)[0]
         seq_s = frames * hdr[18] / 1000.0
         audio_s = _get_audio_length_s(audio_path)
@@ -286,15 +289,20 @@ def check_track_lengths(audio_path, sequence_path):
 
 
 def _pump_output(proc, name, ready_event):
-    """Forward a worker's stdout to our console and watch for its READY token.
+    """Forward a worker's stdout to our log and watch for its READY token.
 
     Draining the pipe also guarantees a chatty worker can never block on a full pipe.
     """
-    for line in proc.stdout:
-        line = line.rstrip()
-        if line == READY_TOKEN:
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == READY_TOKEN or line.endswith(READY_TOKEN):
+            prefix = line[: -len(READY_TOKEN)].strip()
+            if prefix:
+                log.info(f"[{name}] {prefix}")
             ready_event.set()
-        elif line:
+        else:
             log.info(f"[{name}] {line}")
 
 
@@ -393,12 +401,27 @@ def run_track(track_idx, playlist):
         audio_s, seq_s = check_track_lengths(audio_path, sequence_path)
 
         audio_cmd = [sys.executable, "-u", audio_script, audio_path, "--offset", str(audio_offset_s)]
-        sacn_cmd = [sys.executable, "-u", sacn_script, sequence_path, "--universe", str(universe),
-                    "--button-hold", str(button_hold), "--multicast",
-                    "--speed", str(light_speed)]
+        net_cfg = sys_config.get("network", {})
+        sacn_cmd = [
+            sys.executable, "-u", sacn_script, sequence_path,
+            "--universe", str(universe),
+            "--button-hold", str(button_hold),
+            "--speed", str(light_speed),
+        ]
+        destination = net_cfg.get("destination")
+        if destination and not net_cfg.get("multicast", True):
+            sacn_cmd.extend(["--destination", str(destination)])
+        else:
+            sacn_cmd.append("--multicast")
 
-        popen_kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        text=True, bufsize=1)
+        popen_kw = dict(
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=(os.name != "nt"),
+        )
         audio_proc = subprocess.Popen(audio_cmd, **popen_kw)
         sacn_proc = subprocess.Popen(sacn_cmd, **popen_kw)
 
@@ -429,11 +452,12 @@ def run_track(track_idx, playlist):
         for proc in (audio_proc, sacn_proc):
             proc.stdin.write(trigger_msg)
             proc.stdin.flush()
+            proc.stdin.close()
 
         # Phase 3: Wait for completion or early abort signal
         first_exit = None
         expected_s = max([x for x in (audio_s, seq_s) if x] or [0.0])
-        hard_deadline = t0 + expected_s + float(button_hold) + end_grace_s
+        hard_deadline = t0 + max(0.0, float(audio_offset_s)) + expected_s + float(button_hold) + end_grace_s
         while True:
             audio_done = audio_proc.poll() is not None
             sacn_done = sacn_proc.poll() is not None
@@ -478,7 +502,7 @@ def run_track(track_idx, playlist):
 
     # Inter-track delay
     try:
-        inter_track_delay = current_track.get("post_delay_s", 3.0)
+        inter_track_delay = max(0.15, float(current_track.get("post_delay_s", 3.0)))
         log.info("[SHOW] Holding inter-track blackout head...")
         time.sleep(inter_track_delay)
     except Exception as e:
@@ -491,11 +515,17 @@ def graceful_shutdown():
     global sys_config
     log.info("\n[SHOW] Performing graceful show completion and blackout...")
 
-    # Issue standard Priority 100 blackout frame
-    net_cfg = sys_config.get("network", {})
-    universe = net_cfg.get("sacn_universe", 1)
-    priority = net_cfg.get("priority_normal", 100)
-    send_sacn_blackout(universe=universe, priority=priority, addr=net_cfg.get("bind_address", "10.101.1.10"))
+    try:
+        url = f"{INIT_NODE_URL}/api/macro"
+        payload = json.dumps({"action": "OFF"}).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=1.0):
+            pass
+    except Exception:
+        net_cfg = sys_config.get("network", {})
+        universe = net_cfg.get("sacn_universe", 1)
+        priority = net_cfg.get("priority_normal", 100)
+        send_sacn_blackout(universe=universe, priority=priority, addr=net_cfg.get("bind_address", "10.101.1.10"))
 
     log.info("[SHOW] Show engine stopped cleanly. Exiting with status 0.")
 
@@ -513,6 +543,10 @@ def main():
 
     # Load Central Configs
     sys_config, playlist = load_system_configs(args)
+
+    if not playlist:
+        log.warning("[SHOW] Selected playlist is empty. Exiting without running show.")
+        sys.exit(0)
 
     log.info("==================================================")
     log.info(f"   {sys_config.get('show_name', 'RESIDENTIAL LIGHT SHOW DAEMON')}   ")

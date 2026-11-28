@@ -39,8 +39,13 @@ def load_config() -> dict:
     return {}
 
 
+def load_log_level() -> str:
+    cfg = load_config()
+    return cfg.get("system", {}).get("log_level") or cfg.get("log_level", "INFO")
+
+
 # Initialize node logger
-log = get_node_logger("sacn_listener", load_config().get("log_level", "INFO"))
+log = get_node_logger("sacn_listener", load_log_level())
 setup_global_exception_handler(log)
 
 # Dynamic HAL import: Use lgpio on Linux/Raspberry Pi; fallback to dummy mock on non-Linux
@@ -113,7 +118,7 @@ def read_patch(patch_arg: str) -> dict:
     return universes
 
 
-def parse_patch(patch_arg: str, default_nondim: bool = False) -> dict:
+def parse_patch(patch_arg: str, default_nondim: bool = True) -> dict:
     """Return {universe: {DMX address: GPIO config}} for GPIO devices only."""
     raw_universes = read_patch(patch_arg)
     result = {}
@@ -432,11 +437,10 @@ def open_sacn_socket(universes, bind_ip: str):
     """Bind UDP 5568 and pin multicast group membership for each universe to bind_ip."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if hasattr(socket, "SO_REUSEPORT"):
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except OSError:
-            pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+    except OSError:
+        pass
 
     listen_addr = "0.0.0.0" if IS_LINUX else bind_ip
     sock.bind((listen_addr, E131_PORT))

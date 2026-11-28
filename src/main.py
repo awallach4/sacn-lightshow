@@ -127,7 +127,7 @@ class InitializerNode:
                     "scheduler": True,
                 },
                 "network": {
-                    "sacn_universe": 11,
+                    "sacn_universe": 1,
                     "priority_normal": 100,
                     "priority_panic": 200,
                     "multicast": True,
@@ -199,14 +199,23 @@ class InitializerNode:
         if sys_cfg.get("services", {}).get("sacn_listener", True) is True:
             script_map["sacn_listener"] = PROJECT_ROOT / "src" / "sacn" / "sacn_listener.py"
 
+        last_restart_ts = {}
+
         while self.running:
             with self._lock:
                 if not self.running:
                     break
 
+                now = time.monotonic()
                 for name, script_path in script_map.items():
                     proc = self.processes.get(name)
                     if proc and proc.poll() is not None:
+                        prev = last_restart_ts.get(name, 0.0)
+                        if (now - prev) < 10.0:
+                            # Rapid crash loop detected; wait out a 5s cooldown before respawning
+                            if (now - prev) < 5.0:
+                                continue
+                        last_restart_ts[name] = now
                         self.log.warning(
                             f"[INIT] Process '{name}' exited unexpectedly with code {proc.returncode}. Restarting..."
                         )
@@ -218,6 +227,12 @@ class InitializerNode:
                         f"[INIT] Show Control process finished (code {show_proc.returncode}). Returning to OFF state."
                     )
                     self.processes["show_control"] = None
+                    # Reap the entire session/process group first (catches any workers spawned before registration)
+                    if os.name != "nt":
+                        try:
+                            os.killpg(show_proc.pid, signal.SIGKILL)
+                        except Exception:
+                            pass
                     for pid in self.active_worker_pids:
                         try:
                             if os.name != "nt":
@@ -283,7 +298,7 @@ class InitializerNode:
         patch_path = self._get_patch_path()
 
         if not patch_path.exists():
-            fallback_universe = self.config.get("system", {}).get("network", {}).get("sacn_universe", 11)
+            fallback_universe = self.config.get("system", {}).get("network", {}).get("sacn_universe", 1)
             self.log.warning(
                 f"[INIT] Patch config not found at {patch_path}. Defaulting Universe {fallback_universe} to all 512 slots."
             )
@@ -318,13 +333,13 @@ class InitializerNode:
                     self.log.info(f"[INIT] Loaded patch for Universe {univ_id}: {patched_count} active channels.")
 
             if not universe_frames:
-                fallback_universe = self.config.get("system", {}).get("network", {}).get("sacn_universe", 11)
+                fallback_universe = self.config.get("system", {}).get("network", {}).get("sacn_universe", 1)
                 universe_frames[fallback_universe] = [0] * 512
 
             return universe_frames
 
         except Exception as e:
-            fallback_universe = self.config.get("system", {}).get("network", {}).get("sacn_universe", 11)
+            fallback_universe = self.config.get("system", {}).get("network", {}).get("sacn_universe", 1)
             self.log.error(
                 f"[INIT] Failed to parse {patch_path}: {e}. Defaulting Universe {fallback_universe} to all 512 slots."
             )
@@ -747,7 +762,8 @@ def main():
         try:
             if CONFIG_PATH.exists():
                 with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                    return json.load(f).get("log_level", "INFO")
+                    cfg = json.load(f) # (or json.load(f) in main.py)
+                    return cfg.get("system", {}).get("log_level") or cfg.get("log_level", "INFO")
         except Exception:
             pass
         return "INFO"

@@ -1,17 +1,21 @@
 from logging import Logger
-import os
+import json
+import signal
 import sys
 import time
-import json
-import urllib.request
 import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from logger_setup import get_node_logger
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from logger_setup import get_node_logger, setup_global_exception_handler
 
 # --- PATHS & CONFIGURATION ---
-BASE_DIR = Path(__file__).resolve().parent.parent
+BASE_DIR = SRC_DIR.parent
 MAIN_CONFIG_PATH = BASE_DIR / "config" / "main_config.json"
 INIT_NODE_URL = "http://127.0.0.1:5001"
 
@@ -25,7 +29,7 @@ def query_initializer_api(endpoint: str, payload: dict, log: Logger) -> bool:
             url,
             data=data,
             headers={"Content-Type": "application/json"},
-            method="POST"
+            method="POST",
         )
         with urllib.request.urlopen(req, timeout=3.0) as resp:
             return resp.status == 200
@@ -48,28 +52,85 @@ def get_system_status() -> dict:
 class SchedulerNode:
     def __init__(self, main_config_path: Path, log: Logger):
         self.main_config_path = main_config_path
-        self.main_config = self._load_json(self.main_config_path)
         self.log = log
+        self.main_config = self._load_json(self.main_config_path)
 
-        # Force lookup of config/schedule.json
+        # Resolve config/schedule.json
         self.schedule_path = BASE_DIR / "config" / "schedule.json"
         paths_cfg = self.main_config.get("system", {}).get("paths", {})
-        if "schedule_config" in paths_cfg:
-            self.schedule_path = BASE_DIR / paths_cfg["schedule_config"]
+        if paths_cfg.get("schedule_config"):
+            raw_sched = Path(paths_cfg["schedule_config"])
+            self.schedule_path = raw_sched if raw_sched.is_absolute() else (BASE_DIR / raw_sched)
 
+        self._cached_schedule = {}
+        self._cached_mtime = None
         self.running = True
         self.last_triggered_event = None
 
     def _load_json(self, path: Path) -> dict:
         if path.exists():
             try:
-                with open(path, "r") as f:
-                    return json.load(f)
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    return data if isinstance(data, dict) else {}
             except Exception as e:
                 self.log.warning(f"[SCHEDULER] Failed to read {path}: {e}")
         else:
             self.log.warning(f"[SCHEDULER] File not found: {path}")
         return {}
+
+    _VALID_DAYS = frozenset({
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+    })
+
+    def _validate_schedule_matrix(self, schedule_data: dict) -> None:
+        schedule_name = self.main_config.get("system", {}).get("schedule_name") or "schedule"
+        matrix = schedule_data.get(schedule_name)
+        if not isinstance(matrix, dict):
+            self.log.warning(
+                f"[SCHEDULER] Schedule '{schedule_name}' missing or invalid in {self.schedule_path}."
+            )
+            return
+
+        for day_key, times in matrix.items():
+            if day_key not in self._VALID_DAYS:
+                self.log.warning(
+                    f"[SCHEDULER] Invalid weekday key {day_key!r} in '{schedule_name}' "
+                    "(must be lowercase, e.g. 'monday')."
+                )
+            if not isinstance(times, dict):
+                self.log.warning(
+                    f"[SCHEDULER] Entries for '{day_key}' in '{schedule_name}' must be an object."
+                )
+                continue
+            for time_key in times:
+                if (
+                    not isinstance(time_key, str)
+                    or len(time_key) != 4
+                    or not time_key.isdigit()
+                    or not (0 <= int(time_key[:2]) <= 23 and 0 <= int(time_key[2:]) <= 59)
+                ):
+                    self.log.warning(
+                        f"[SCHEDULER] Invalid time key {time_key!r} under '{day_key}' "
+                        "(expected 4-digit 24h HHMM format, e.g. '2003')."
+                    )
+
+    def _get_schedule_data(self) -> dict:
+        """Reloads schedule.json only when its mtime changes to avoid constant SD card reads."""
+        try:
+            mtime = self.schedule_path.stat().st_mtime
+            if mtime != self._cached_mtime:
+                self._cached_schedule = self._load_json(self.schedule_path)
+                self._cached_mtime = mtime
+                self._validate_schedule_matrix(self._cached_schedule)
+        except FileNotFoundError:
+            if self._cached_mtime is not None:
+                self.log.warning(f"[SCHEDULER] File not found: {self.schedule_path}")
+                self._cached_schedule = {}
+                self._cached_mtime = None
+        except Exception as e:
+            self.log.warning(f"[SCHEDULER] Failed to stat {self.schedule_path}: {e}")
+        return self._cached_schedule
 
     def run(self):
         show_name = self.main_config.get("system", {}).get("show_name") or "Holiday Lightshow"
@@ -79,7 +140,7 @@ class SchedulerNode:
         self.log.info(f"   {show_name.upper()} - SCHEDULER DAEMON   ")
         self.log.info("==================================================")
         self.log.info(f"[SCHEDULER] Main config: {self.main_config_path}")
-        self.log.info(f"[SCHEULDER] Schedule: {schedule_name}")
+        self.log.info(f"[SCHEDULER] Schedule: {schedule_name}")
         self.log.info(f"[SCHEDULER] Schedule matrix source: {self.schedule_path}")
         self.log.info(f"[SCHEDULER] API Target: {INIT_NODE_URL}")
 
@@ -90,10 +151,6 @@ class SchedulerNode:
                 time_key = now.strftime("%H%M")         # e.g. "2003"
                 event_id = f"{day_name}_{time_key}"
 
-                # Automatically clear latch if minute has changed
-                if self.last_triggered_event and not self.last_triggered_event.endswith(time_key):
-                    self.last_triggered_event = None
-
                 # Query Initializer status
                 status = get_system_status()
                 current_state = status.get("system_state", "UNKNOWN")
@@ -103,16 +160,18 @@ class SchedulerNode:
                     time.sleep(5.0)
                     continue
 
-                # Load latest schedule matrix
-                schedule_data = self._load_json(self.schedule_path)
-                day_schedule = schedule_data.get(schedule_name, {}).get(day_name, {})
+                # Load latest schedule matrix (cached by mtime)
+                schedule_data = self._get_schedule_data()
+                day_schedule = (schedule_data.get(schedule_name) or {}).get(day_name) or {}
 
                 # Check if current minute key exists in schedule
-                if time_key in day_schedule:
+                if time_key in day_schedule and day_schedule[time_key] is not None:
                     action_target = str(day_schedule[time_key]).strip()
 
-                    if self.last_triggered_event != event_id:
-                        self.log.info(f"\n[SCHEDULER] Match found! [{day_name.upper()} {time_key}] -> Target: '{action_target}'")
+                    if action_target and self.last_triggered_event != event_id:
+                        self.log.info(
+                            f"\n[SCHEDULER] Match found! [{day_name.upper()} {time_key}] -> Target: '{action_target}'"
+                        )
 
                         success = False
                         if action_target.upper() in ("ON", "ALL_ON"):
@@ -122,14 +181,12 @@ class SchedulerNode:
                         elif action_target.upper() == "PANIC":
                             success = query_initializer_api("/api/macro", {"action": "PANIC"}, self.log)
                         else:
-                            # Treat any other string as a playlist name.
-                            # /api/show/start kills whatever is running before starting, so never fire it
-                            # while a show is in progress: that would restart the show mid-song. (It also
-                            # makes a retry safe if an earlier request timed out after the show had started.)
                             if current_state == "SHOW_RUNNING":
                                 now_playing = status.get("now_playing") or "unknown track"
-                                self.log.info(f"[SCHEDULER] Skipping '{action_target}' for {event_id}: a show is already "
-                                      f"running (now playing: {now_playing}).")
+                                self.log.info(
+                                    f"[SCHEDULER] Skipping '{action_target}' for {event_id}: a show is already "
+                                    f"running (now playing: {now_playing})."
+                                )
                                 self.last_triggered_event = event_id
                                 time.sleep(5.0)
                                 continue
@@ -138,6 +195,8 @@ class SchedulerNode:
                         if success:
                             self.last_triggered_event = event_id
                             self.log.info(f"[SCHEDULER] Command successfully dispatched for {event_id}.")
+                else:
+                    self.last_triggered_event = None
 
             except Exception as e:
                 self.log.error(f"[SCHEDULER] Exception in main loop: {e}")
@@ -152,15 +211,25 @@ class SchedulerNode:
 def main():
     def load_log_level() -> str:
         try:
-            if Path(MAIN_CONFIG_PATH).exists():
-                with open(Path(MAIN_CONFIG_PATH), "r", encoding="utf-8") as f:
-                    return json.load(f).get("log_level", "INFO")
+            if MAIN_CONFIG_PATH.exists():
+                with open(MAIN_CONFIG_PATH, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                    return cfg.get("system", {}).get("log_level") or cfg.get("log_level", "INFO")
         except Exception:
             pass
         return "INFO"
 
     log = get_node_logger("scheduler", load_log_level())
+    setup_global_exception_handler(log)
     scheduler = SchedulerNode(MAIN_CONFIG_PATH, log)
+
+    def _sig_handler(signum, frame):
+        scheduler.stop()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    signal.signal(signal.SIGTERM, _sig_handler)
+
     try:
         scheduler.run()
     except (KeyboardInterrupt, SystemExit):

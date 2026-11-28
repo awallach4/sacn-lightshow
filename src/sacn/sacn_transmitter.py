@@ -23,6 +23,8 @@ import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+import mmap
+from collections import OrderedDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -34,7 +36,24 @@ from logger_setup import get_node_logger, setup_global_exception_handler
 # Printed on stdout once decoding/network setup is finished, so the show
 # controller knows it can safely hand out the shared T0 start time.
 READY_TOKEN = "@@READY@@"
-CONFIG_FILE = Path("config/main_config.json")
+
+def resolve_config_path() -> Path:
+    cwd_cfg = Path("config/main_config.json")
+    if cwd_cfg.exists():
+        return cwd_cfg
+    return PROJECT_ROOT / "config" / "main_config.json"
+
+CONFIG_FILE = resolve_config_path()
+
+def load_log_level() -> str:
+    try:
+        if CONFIG_FILE.exists():
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+                return cfg.get("system", {}).get("log_level") or cfg.get("log_level", "INFO")
+    except Exception:
+        pass
+    return "INFO"
 
 
 @dataclass(frozen=True)
@@ -47,15 +66,6 @@ class FseqInfo:
     compression: int = 0  # 0 none, 1 zstd, 2 zlib
     blocks: tuple[tuple[int, int], ...] = ()  # (first_frame, compressed_size)
     ranges: tuple[tuple[int, int], ...] = ()  # (zero-based start, channel length)
-
-def load_log_level() -> str:
-    try:
-        if CONFIG_FILE.exists():
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f).get("log_level", "INFO")
-    except Exception:
-        pass
-    return "INFO"
 
 # Initialize node logger
 log = get_node_logger("sacn_transmitter", load_log_level())
@@ -127,98 +137,143 @@ def read_header(data: bytes) -> FseqInfo:
 
 
 class FrameSource:
-    """Random-access sequence of packed frames.
+    """Random-access sequence of packed frames backed by mmap and on-demand block decompression."""
 
-    Random access (instead of a one-shot generator) lets playback *skip* frames
-    to catch up with the clock if the CPU ever stalls, instead of slipping
-    permanently behind the audio.
-    """
-
-    def __init__(self, count: int, frame_bytes: int, raw: bytes | None = None,
-                 offset: int = 0, chunks: list[tuple[int, bytes]] | None = None):
-        self._count = count
-        self._fb = frame_bytes
-        self._raw = raw
-        self._offset = offset
-        self._chunks = chunks or []
-        self._firsts = [first for first, _ in self._chunks]
+    def __init__(
+        self,
+        file_obj,
+        mm: mmap.mmap,
+        info: FseqInfo,
+        blocks: list[tuple[int, int, int]] | None = None,
+        decompressor=None,
+    ):
+        self._file = file_obj
+        self._mm = mm
+        self._info = info
+        self._count = info.frame_count
+        self._fb = info.channel_count
+        self._blocks = blocks or []  # (first_frame, file_offset, compressed_size)
+        self._firsts = [b[0] for b in self._blocks]
+        self._decompressor = decompressor
+        self._cache: OrderedDict[int, bytes] = OrderedDict()
 
     def __len__(self) -> int:
         return self._count
 
-    def __getitem__(self, i: int) -> bytes:
-        if not 0 <= i < self._count:
-            raise IndexError(i)
-        if self._raw is not None:
-            s = self._offset + i * self._fb
-            return self._raw[s:s + self._fb]
-        k = bisect.bisect_right(self._firsts, i) - 1
-        first, chunk = self._chunks[k]
-        s = (i - first) * self._fb
-        return chunk[s:s + self._fb]
-
-
-def load_frames(path: Path) -> tuple[FseqInfo, FrameSource]:
-    """Read + fully decode the file once; return metadata and a FrameSource."""
-    raw = path.read_bytes()
-    info = read_header(raw)
-    frame_bytes = info.channel_count
-
-    if info.version == 1 or info.compression == 0:
-        expected = info.frame_count * frame_bytes
-        if info.data_offset + expected > len(raw):
-            raise ValueError(f"Uncompressed channel data is truncated: expected {expected} bytes.")
-        return info, FrameSource(info.frame_count, frame_bytes, raw=raw, offset=info.data_offset)
-
-    # V2 compressed data is a sequence of independently compressed blocks.
-    starts = [(first, size) for first, size in info.blocks if size > 0]
-    starts.sort(key=lambda item: item[0])
-    if not starts or starts[0][0] != 0:
-        raise ValueError("Compressed FSEQ blocks do not start at frame 0.")
-    for i, (first, _) in enumerate(starts):
-        if first < 0 or first >= info.frame_count or (i and first <= starts[i - 1][0]):
-            raise ValueError("Invalid or non-increasing FSEQ compression block frame index.")
-
-    zstandard = None
-    if info.compression == 1:
+    def close(self) -> None:
         try:
-            import zstandard  # type: ignore
-        except ImportError as exc:
-            raise RuntimeError("This file uses Zstandard compression. Install it with: python -m pip install zstandard") from exc
+            self._mm.close()
+        finally:
+            self._file.close()
 
-    decoded: list[tuple[int, bytes]] = []
-    cursor = info.data_offset
-    for i, (first, compressed_size) in enumerate(starts):
-        next_frame = starts[i + 1][0] if i + 1 < len(starts) else info.frame_count
-        expected_size = (next_frame - first) * frame_bytes
-        chunk = raw[cursor:cursor + compressed_size]
-        if len(chunk) != compressed_size:
-            raise ValueError(f"Compressed block at frame {first} extends beyond end of file.")
-        cursor += compressed_size
-        if info.compression == 1:
+    def _decode_block(self, block_idx: int) -> bytes:
+        cached = self._cache.get(block_idx)
+        if cached is not None:
+            self._cache.move_to_end(block_idx)
+            return cached
+
+        first, offset, compressed_size = self._blocks[block_idx]
+        next_frame = (
+            self._blocks[block_idx + 1][0]
+            if block_idx + 1 < len(self._blocks)
+            else self._count
+        )
+        expected_size = (next_frame - first) * self._fb
+        chunk = self._mm[offset : offset + compressed_size]
+
+        if self._info.compression == 1:
             try:
-                decoded_chunk = zstandard.ZstdDecompressor().decompress(
-                    chunk, max_output_size=expected_size
-                )
+                decoded = self._decompressor.decompress(chunk, max_output_size=expected_size)
             except Exception as exc:
                 raise ValueError(f"Could not decompress Zstandard block at frame {first}: {exc}") from exc
         else:
             try:
-                decoded_chunk = zlib.decompress(chunk)
+                decoded = zlib.decompress(chunk)
             except zlib.error as exc:
-                # Some older FSEQ files store the first block uncompressed.
                 if len(chunk) == expected_size:
-                    decoded_chunk = chunk
+                    decoded = bytes(chunk)
                 else:
                     raise ValueError(f"Could not decompress zlib block at frame {first}: {exc}") from exc
-        if len(decoded_chunk) != expected_size:
-            raise ValueError(
-                f"Block starting at frame {first} decoded to {len(decoded_chunk)} bytes; "
-                f"expected {expected_size}."
-            )
-        decoded.append((first, decoded_chunk))
 
-    return info, FrameSource(info.frame_count, frame_bytes, chunks=decoded)
+        if len(decoded) != expected_size:
+            raise ValueError(
+                f"Block starting at frame {first} decoded to {len(decoded)} bytes; expected {expected_size}."
+            )
+
+        self._cache[block_idx] = decoded
+        if len(self._cache) > 2:
+            self._cache.popitem(last=False)
+        return decoded
+
+    def __getitem__(self, i: int) -> bytes:
+        if not 0 <= i < self._count:
+            raise IndexError(i)
+        if self._info.version == 1 or self._info.compression == 0:
+            s = self._info.data_offset + i * self._fb
+            return self._mm[s : s + self._fb]
+
+        k = bisect.bisect_right(self._firsts, i) - 1
+        first = self._blocks[k][0]
+        decoded = self._decode_block(k)
+        s = (i - first) * self._fb
+        return decoded[s : s + self._fb]
+
+
+def load_frames(path: Path) -> tuple[FseqInfo, FrameSource]:
+    """Memory-map the FSEQ file, validate headers/offsets, and return a lazy FrameSource."""
+    file_obj = path.open("rb")
+    try:
+        mm = mmap.mmap(file_obj.fileno(), 0, access=mmap.ACCESS_READ)
+    except Exception:
+        file_obj.close()
+        raise
+
+    try:
+        header_probe = mm[: min(len(mm), 65536)]
+        info = read_header(header_probe)
+        frame_bytes = info.channel_count
+
+        if info.version == 1 or info.compression == 0:
+            expected = info.frame_count * frame_bytes
+            if info.data_offset + expected > len(mm):
+                raise ValueError(f"Uncompressed channel data is truncated: expected {expected} bytes.")
+            return info, FrameSource(file_obj, mm, info)
+
+        starts = [(first, size) for first, size in info.blocks if size > 0]
+        starts.sort(key=lambda item: item[0])
+        if not starts or starts[0][0] != 0:
+            raise ValueError("Compressed FSEQ blocks do not start at frame 0.")
+        for i, (first, _) in enumerate(starts):
+            if first < 0 or first >= info.frame_count or (i and first <= starts[i - 1][0]):
+                raise ValueError("Invalid or non-increasing FSEQ compression block frame index.")
+
+        decompressor = None
+        if info.compression == 1:
+            try:
+                import zstandard  # type: ignore
+                decompressor = zstandard.ZstdDecompressor()
+            except ImportError as exc:
+                raise RuntimeError(
+                    "This file uses Zstandard compression. Install it with: python -m pip install zstandard"
+                ) from exc
+
+        blocks: list[tuple[int, int, int]] = []
+        cursor = info.data_offset
+        for first, compressed_size in starts:
+            if cursor + compressed_size > len(mm):
+                raise ValueError(f"Compressed block at frame {first} extends beyond end of file.")
+            blocks.append((first, cursor, compressed_size))
+            cursor += compressed_size
+
+        source = FrameSource(file_obj, mm, info, blocks=blocks, decompressor=decompressor)
+        # Pre-warm block 0 before @@READY@@ so frame 0 has zero decompression latency at T0
+        if info.frame_count > 0:
+            _ = source[0]
+        return info, source
+    except Exception:
+        mm.close()
+        file_obj.close()
+        raise
 
 
 def frame_to_universes(frame: bytes, ranges: tuple[tuple[int, int], ...],
@@ -361,6 +416,7 @@ def play(args: argparse.Namespace) -> None:
         except Exception:
             pass
         sender.stop()
+        frames.close()
 
 
 def main() -> int:
