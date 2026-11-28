@@ -6,6 +6,8 @@ import json
 import sys
 import time
 from pathlib import Path
+import socket
+import struct
 
 import sacn
 
@@ -276,30 +278,67 @@ def cleanup_drivers(chip, drivers: dict):
 def make_universe_callback(chip, universe: int, universe_drivers: dict):
     """Create a callback bound to one universe's configured GPIO channels."""
     def callback(packet):
-        dmx_data = packet.dmxData
-        for address, driver in universe_drivers.items():
-            index = address - 1
-            if index >= len(dmx_data):
-                continue
+        try:
+            dmx_data = packet.dmxData
+            for address, driver in universe_drivers.items():
+                index = address - 1
+                if index >= len(dmx_data):
+                    continue
 
-            level = dmx_data[index]
-            pin = driver["pin"]
-            
-            if driver["type"] == "nondim":
-                state = 1 if level >= 128 else 0
-                if IS_LINUX and lgpio is not None:
-                    lgpio.gpio_write(chip, pin, state)
+                level = dmx_data[index]
+                pin = driver["pin"]
+
+                if driver["type"] == "nondim":
+                    state = 1 if level >= 128 else 0
+                    if IS_LINUX and lgpio is not None:
+                        lgpio.gpio_write(chip, pin, state)
+                    else:
+                        chip.gpio_write(pin, state)
                 else:
-                    chip.gpio_write(pin, state)
-            else:
-                # DMX 0-255 mapped to 0.0% - 100.0% PWM duty cycle
-                duty_cycle = (level / 255.0) * 100.0
-                if IS_LINUX and lgpio is not None:
-                    lgpio.tx_pwm(chip, pin, 100, duty_cycle)
-                else:
-                    chip.tx_pwm(pin, 100, duty_cycle)
+                    duty_cycle = (level / 255.0) * 100.0
+                    if IS_LINUX and lgpio is not None:
+                        lgpio.tx_pwm(chip, pin, 100, duty_cycle)
+                    else:
+                        chip.tx_pwm(pin, 100, duty_cycle)
+        except Exception:
+            log.exception(f"[sACN] Error processing packet on Universe {universe}")
 
     return callback
+
+
+def _join_universe_on_interface(receiver, universe: int, bind_ip: str):
+    """Pin multicast group membership explicitly to bind_ip (with fallback to python-sacn default)."""
+    mcast_ip = f"239.255.{(universe >> 8) & 0xFF}.{universe & 0xFF}"
+    sock = getattr(receiver, "_socket", None)
+    if sock is None and hasattr(receiver, "_listener"):
+        sock = getattr(receiver._listener, "_socket", None)
+
+    if sock is not None and bind_ip and bind_ip != "0.0.0.0":
+        try:
+            mreq = socket.inet_aton(mcast_ip) + socket.inet_aton(bind_ip)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            return ("explicit", mreq)
+        except OSError as exc:
+            log.warning(
+                f"[sACN] Explicit IP_ADD_MEMBERSHIP on {bind_ip} failed ({exc}); "
+                f"falling back to default join_multicast({universe})."
+            )
+
+    receiver.join_multicast(universe)
+    return ("default", universe)
+
+
+def _leave_universe_on_interface(receiver, handle):
+    """Leave multicast group using the matching handle returned by _join_universe_on_interface."""
+    mode, payload = handle
+    if mode == "explicit":
+        sock = getattr(receiver, "_socket", None)
+        if sock is None and hasattr(receiver, "_listener"):
+            sock = getattr(receiver._listener, "_socket", None)
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, payload)
+    else:
+        receiver.leave_multicast(payload)
 
 
 def main():
@@ -312,7 +351,7 @@ def main():
     def _load_config():
         if CONFIG_FILE.exists():
             try:
-                with open(CONFIG_FILE, "r") as f:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     return json.load(f)
             except Exception as e:
                 log.warning(f"[INIT] Failed to read {CONFIG_FILE}: {e}")
@@ -320,9 +359,11 @@ def main():
 
     config = _load_config()
     net_cfg = config.get("system", {}).get("network", {})
+    bind_ip = net_cfg.get("bind_address", "10.101.1.10")
+
     chip = open_gpio_chip(0)
     drivers = create_drivers(chip, patch_map)
-    receiver = sacn.sACNreceiver(bind_address=net_cfg.get("bind_address", "10.101.1.10"))
+    receiver = sacn.sACNreceiver(bind_address=bind_ip)
     joined_universes = []
 
     # Register one packet callback for every universe containing GPIO channels.
@@ -339,8 +380,8 @@ def main():
     try:
         receiver.start()
         for universe in sorted(drivers):
-            receiver.join_multicast(universe)
-            joined_universes.append(universe)
+            handle = _join_universe_on_interface(receiver, universe, bind_ip)
+            joined_universes.append(handle)
 
         log.info("sACN GPIO listener active on patched universes:")
         for universe in sorted(patch_map):
@@ -359,8 +400,11 @@ def main():
         log.info("\nShutting down sACN GPIO listener...")
     finally:
         try:
-            for universe in joined_universes:
-                receiver.leave_multicast(universe)
+            for handle in joined_universes:
+                try:
+                    _leave_universe_on_interface(receiver, handle)
+                except Exception:
+                    pass
             receiver.stop()
         finally:
             cleanup_drivers(chip, drivers)
