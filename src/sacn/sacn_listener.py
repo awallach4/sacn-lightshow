@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 import socket
 import struct
+import threading
 
 import sacn
 
@@ -274,38 +275,6 @@ def cleanup_drivers(chip, drivers: dict):
         except Exception:
             pass
 
-
-def make_universe_callback(chip, universe: int, universe_drivers: dict):
-    """Create a callback bound to one universe's configured GPIO channels."""
-    def callback(packet):
-        try:
-            dmx_data = packet.dmxData
-            for address, driver in universe_drivers.items():
-                index = address - 1
-                if index >= len(dmx_data):
-                    continue
-
-                level = dmx_data[index]
-                pin = driver["pin"]
-
-                if driver["type"] == "nondim":
-                    state = 1 if level >= 128 else 0
-                    if IS_LINUX and lgpio is not None:
-                        lgpio.gpio_write(chip, pin, state)
-                    else:
-                        chip.gpio_write(pin, state)
-                else:
-                    duty_cycle = (level / 255.0) * 100.0
-                    if IS_LINUX and lgpio is not None:
-                        lgpio.tx_pwm(chip, pin, 100, duty_cycle)
-                    else:
-                        chip.tx_pwm(pin, 100, duty_cycle)
-        except Exception:
-            log.exception(f"[sACN] Error processing packet on Universe {universe}")
-
-    return callback
-
-
 def _join_universe_on_interface(receiver, universe: int, bind_ip: str):
     """Pin multicast group membership explicitly to bind_ip (with fallback to python-sacn default)."""
     mcast_ip = f"239.255.{(universe >> 8) & 0xFF}.{universe & 0xFF}"
@@ -340,6 +309,88 @@ def _leave_universe_on_interface(receiver, handle):
     else:
         receiver.leave_multicast(payload)
 
+SOURCE_TIMEOUT_S = 3.0  # E1.31 specifies 2.5s network data loss timeout; 3.0s safely covers 1Hz keep-alives
+
+
+class UniverseMerger:
+    """Per-universe, per-CID HTP merger with E1.31 stream_terminated and timeout handling."""
+
+    def __init__(self, chip, drivers: dict):
+        self.chip = chip
+        self.drivers = drivers  # {universe: {address: driver}}
+        self._lock = threading.Lock()
+        # {universe: {cid_bytes: {"last_seen": float, "dmx": tuple[int, ...]}}}
+        self._sources = {u: {} for u in drivers}
+        self._timed_out = {u: True for u in drivers}
+
+    def handle_packet(self, universe: int, packet) -> None:
+        if universe not in self.drivers:
+            return
+
+        cid = bytes(getattr(packet, "cid", b""))
+        terminated = bool(getattr(packet, "streamTerminated", False))
+        now = time.monotonic()
+
+        with self._lock:
+            u_sources = self._sources[universe]
+            if terminated:
+                u_sources.pop(cid, None)
+            else:
+                u_sources[cid] = {
+                    "last_seen": now,
+                    "dmx": tuple(packet.dmxData),
+                }
+                self._timed_out[universe] = False
+
+            self._apply_htp_locked(universe, now)
+
+    def check_timeouts(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for universe in self.drivers:
+                u_sources = self._sources[universe]
+                expired = [
+                    cid for cid, entry in u_sources.items()
+                    if (now - entry["last_seen"]) > SOURCE_TIMEOUT_S
+                ]
+                for cid in expired:
+                    u_sources.pop(cid, None)
+
+                if expired:
+                    self._apply_htp_locked(universe, now)
+
+    def _apply_htp_locked(self, universe: int, now: float) -> None:
+        u_sources = self._sources[universe]
+        universe_drivers = self.drivers[universe]
+
+        if not u_sources:
+            if not self._timed_out[universe]:
+                self._timed_out[universe] = True
+                log.info(f"[sACN] Universe {universe} has no active sources; setting its GPIO outputs off.")
+                set_universe_off(self.chip, universe_drivers)
+            return
+
+        active_buffers = [entry["dmx"] for entry in u_sources.values()]
+        for address, driver in universe_drivers.items():
+            index = address - 1
+            level = 0
+            for buf in active_buffers:
+                if index < len(buf) and buf[index] > level:
+                    level = buf[index]
+
+            pin = driver["pin"]
+            if driver["type"] == "nondim":
+                state = 1 if level >= 128 else 0
+                if IS_LINUX and lgpio is not None:
+                    lgpio.gpio_write(self.chip, pin, state)
+                else:
+                    self.chip.gpio_write(pin, state)
+            else:
+                duty_cycle = (level / 255.0) * 100.0
+                if IS_LINUX and lgpio is not None:
+                    lgpio.tx_pwm(self.chip, pin, 100, duty_cycle)
+                else:
+                    self.chip.tx_pwm(pin, 100, duty_cycle)
 
 def main():
     args = parse_args()
@@ -367,15 +418,17 @@ def main():
     joined_universes = []
 
     # Register one packet callback for every universe containing GPIO channels.
-    for universe, universe_drivers in drivers.items():
-        callback = make_universe_callback(chip, universe, universe_drivers)
-        receiver.listen_on("universe", universe=universe)(callback)
+    merger = UniverseMerger(chip, patch_map_drivers := drivers)
 
-    @receiver.listen_on("availability")
-    def availability_callback(universe, changed):
-        if changed in ("timeout", "stream_terminated") and universe in drivers:
-            log.info(f"[sACN] Universe {universe} {changed}; setting its GPIO outputs off.")
-            set_universe_off(chip, drivers[universe])
+    for universe in drivers:
+        def _make_handler(u):
+            def _on_packet(packet):
+                try:
+                    merger.handle_packet(u, packet)
+                except Exception:
+                    log.exception(f"[sACN] Error processing packet on Universe {u}")
+            return _on_packet
+        receiver.listen_on("universe", universe=universe)(_make_handler(universe))
 
     try:
         receiver.start()
@@ -395,7 +448,8 @@ def main():
                 )
 
         while True:
-            time.sleep(1)
+            time.sleep(0.25)
+            merger.check_timeouts()
     except KeyboardInterrupt:
         log.info("\nShutting down sACN GPIO listener...")
     finally:
