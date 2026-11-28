@@ -3,14 +3,12 @@
 
 import argparse
 import json
-import sys
-import time
-from pathlib import Path
 import socket
 import struct
+import sys
 import threading
-
-import sacn
+import time
+from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_FILE = Path("config/main_config.json")
@@ -223,7 +221,7 @@ def create_drivers(chip, patch_map: dict) -> dict:
             drivers[universe] = {}
             for address, config in channels.items():
                 pin = config["pin"]
-                
+
                 # Claim pin as output, initialized to LOW (0)
                 if IS_LINUX and lgpio is not None:
                     lgpio.gpio_claim_output(chip, pin, 0)
@@ -261,53 +259,20 @@ def set_universe_off(chip, universe_drivers: dict):
             if IS_LINUX and lgpio is not None:
                 lgpio.tx_pwm(chip, pin, 100, 0.0)
             else:
-                chip.tx_pwm(pin, 0.0)
+                chip.tx_pwm(pin, 100, 0.0)
 
 
 def cleanup_drivers(chip, drivers: dict):
     """Set all outputs off and close the lgpio chip handle."""
     for universe_drivers in drivers.values():
         set_universe_off(chip, universe_drivers)
-    
+
     if IS_LINUX and lgpio is not None:
         try:
             lgpio.gpiochip_close(chip)
         except Exception:
             pass
 
-def _join_universe_on_interface(receiver, universe: int, bind_ip: str):
-    """Pin multicast group membership explicitly to bind_ip (with fallback to python-sacn default)."""
-    mcast_ip = f"239.255.{(universe >> 8) & 0xFF}.{universe & 0xFF}"
-    sock = getattr(receiver, "_socket", None)
-    if sock is None and hasattr(receiver, "_listener"):
-        sock = getattr(receiver._listener, "_socket", None)
-
-    if sock is not None and bind_ip and bind_ip != "0.0.0.0":
-        try:
-            mreq = socket.inet_aton(mcast_ip) + socket.inet_aton(bind_ip)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            return ("explicit", mreq)
-        except OSError as exc:
-            log.warning(
-                f"[sACN] Explicit IP_ADD_MEMBERSHIP on {bind_ip} failed ({exc}); "
-                f"falling back to default join_multicast({universe})."
-            )
-
-    receiver.join_multicast(universe)
-    return ("default", universe)
-
-
-def _leave_universe_on_interface(receiver, handle):
-    """Leave multicast group using the matching handle returned by _join_universe_on_interface."""
-    mode, payload = handle
-    if mode == "explicit":
-        sock = getattr(receiver, "_socket", None)
-        if sock is None and hasattr(receiver, "_listener"):
-            sock = getattr(receiver._listener, "_socket", None)
-        if sock is not None:
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, payload)
-    else:
-        receiver.leave_multicast(payload)
 
 SOURCE_TIMEOUT_S = 3.0  # E1.31 specifies 2.5s network data loss timeout; 3.0s safely covers 1Hz keep-alives
 E131_PORT = 5568
@@ -315,7 +280,7 @@ E131_PACKET_IDENTIFIER = b"ASC-E1.17\x00\x00\x00"
 
 
 def parse_e131_packet(data: bytes):
-    """Parse raw E1.31 UDP payload into (universe, cid, terminated, dmx_data) or None."""
+    """Parse raw E1.31 UDP payload into (universe, cid, priority, terminated, dmx_data) or None."""
     if len(data) < 126:
         return None
     if data[4:16] != E131_PACKET_IDENTIFIER:
@@ -328,27 +293,28 @@ def parse_e131_packet(data: bytes):
         return None
 
     cid = data[22:38]
+    priority = data[108]
     options = data[112]
     if options & 0x80:  # Ignore Preview_Data frames
         return None
     terminated = bool(options & 0x40)
     universe = struct.unpack("!H", data[113:115])[0]
     dmx_data = data[126:]
-    return universe, cid, terminated, dmx_data
+    return universe, cid, priority, terminated, dmx_data
 
 
 class UniverseMerger:
-    """Per-universe, per-CID HTP merger with E1.31 stream_terminated and timeout handling."""
+    """Per-universe, per-CID priority-aware HTP merger with E1.31 stream_terminated and timeout handling."""
 
     def __init__(self, chip, drivers: dict):
         self.chip = chip
         self.drivers = drivers  # {universe: {address: driver}}
         self._lock = threading.Lock()
-        # {universe: {cid_bytes: {"last_seen": float, "dmx": bytes}}}
+        # {universe: {cid_bytes: {"last_seen": float, "priority": int, "dmx": bytes}}}
         self._sources = {u: {} for u in drivers}
         self._timed_out = {u: True for u in drivers}
 
-    def handle_frame(self, universe: int, cid: bytes, terminated: bool, dmx_data: bytes) -> None:
+    def handle_frame(self, universe: int, cid: bytes, priority: int, terminated: bool, dmx_data: bytes) -> None:
         if universe not in self.drivers:
             return
 
@@ -360,6 +326,7 @@ class UniverseMerger:
             else:
                 u_sources[cid] = {
                     "last_seen": now,
+                    "priority": priority,
                     "dmx": dmx_data,
                 }
                 self._timed_out[universe] = False
@@ -392,7 +359,13 @@ class UniverseMerger:
                 set_universe_off(self.chip, universe_drivers)
             return
 
-        active_buffers = [entry["dmx"] for entry in u_sources.values()]
+        # E1.31 arbitration: HTP merge only across sources at the highest active priority
+        max_priority = max(entry["priority"] for entry in u_sources.values())
+        active_buffers = [
+            entry["dmx"] for entry in u_sources.values()
+            if entry["priority"] == max_priority
+        ]
+
         for address, driver in universe_drivers.items():
             index = address - 1
             level = 0
@@ -440,6 +413,7 @@ def open_sacn_socket(universes, bind_ip: str):
 
     return sock, memberships
 
+
 def main():
     args = parse_args()
     try:
@@ -463,9 +437,11 @@ def main():
     chip = open_gpio_chip(0)
     drivers = create_drivers(chip, patch_map)
     merger = UniverseMerger(chip, drivers)
-    sock, memberships = open_sacn_socket(drivers.keys(), bind_ip)
+    sock = None
+    memberships = []
 
     try:
+        sock, memberships = open_sacn_socket(drivers.keys(), bind_ip)
         log.info("sACN GPIO listener active on patched universes:")
         for universe in sorted(patch_map):
             channels = patch_map[universe]
@@ -482,8 +458,8 @@ def main():
                 data, _addr = sock.recvfrom(2048)
                 parsed = parse_e131_packet(data)
                 if parsed is not None:
-                    universe, cid, terminated, dmx_data = parsed
-                    merger.handle_frame(universe, cid, terminated, dmx_data)
+                    universe, cid, priority, terminated, dmx_data = parsed
+                    merger.handle_frame(universe, cid, priority, terminated, dmx_data)
             except socket.timeout:
                 pass
             except Exception:
@@ -494,12 +470,13 @@ def main():
         log.info("\nShutting down sACN GPIO listener...")
     finally:
         try:
-            for mreq in memberships:
-                try:
-                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
-                except Exception:
-                    pass
-            sock.close()
+            if sock is not None:
+                for mreq in memberships:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
+                    except Exception:
+                        pass
+                sock.close()
         finally:
             cleanup_drivers(chip, drivers)
         log.info("sACN GPIO listener stopped.")
