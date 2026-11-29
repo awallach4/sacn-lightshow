@@ -21,6 +21,8 @@ CONFIG_PATH = PROJECT_ROOT / "config" / "main_config.json"
 PATCH_PATH = PROJECT_ROOT / "config" / "patch.json"
 IPC_PORT = 5001  # Internal API port for IPC communication from app.py / CLI
 
+MANAGED_NODES = ("web_server", "scheduler", "sacn_listener")
+
 
 class State:
     OFF = "OFF"
@@ -91,6 +93,7 @@ class InitializerNode:
             "sacn_listener": None,
             "show_control": None,
         }
+        self.manually_stopped = set()
         self.active_worker_pids = []
 
         # Background threads
@@ -138,6 +141,14 @@ class InitializerNode:
                 },
             }
         }
+
+    def _get_node_script(self, name: str) -> Path | None:
+        script_map = {
+            "web_server": PROJECT_ROOT / "src" / "web" / "app.py",
+            "scheduler": PROJECT_ROOT / "src" / "scheduler.py",
+            "sacn_listener": PROJECT_ROOT / "src" / "sacn" / "sacn_listener.py",
+        }
+        return script_map.get(name)
 
     def _spawn_node(self, name: str, script_path: Path):
         if not script_path.exists():
@@ -208,11 +219,12 @@ class InitializerNode:
 
                 now = time.monotonic()
                 for name, script_path in script_map.items():
+                    if name in self.manually_stopped:
+                        continue
                     proc = self.processes.get(name)
                     if proc and proc.poll() is not None:
                         prev = last_restart_ts.get(name, 0.0)
                         if (now - prev) < 10.0:
-                            # Rapid crash loop detected; wait out a 5s cooldown before respawning
                             if (now - prev) < 5.0:
                                 continue
                         last_restart_ts[name] = now
@@ -227,7 +239,6 @@ class InitializerNode:
                         f"[INIT] Show Control process finished (code {show_proc.returncode}). Returning to OFF state."
                     )
                     self.processes["show_control"] = None
-                    # Reap the entire session/process group first (catches any workers spawned before registration)
                     if os.name != "nt":
                         try:
                             os.killpg(show_proc.pid, signal.SIGKILL)
@@ -253,41 +264,100 @@ class InitializerNode:
 
             time.sleep(2.0)
 
-    # --- CONFIG RESTART ACTIONS ---
-    def restart_node(self, name: str):
-        """Safely restarts a single managed child node process."""
-        sys_cfg = self.config.get("system", {})
-        script_map = {
-            "web_server": PROJECT_ROOT / "src" / "web" / "app.py",
-        }
-        if sys_cfg.get("services", {}).get("scheduler", True) is True:
-            script_map["scheduler"] = PROJECT_ROOT / "src" / "scheduler.py"
-        if sys_cfg.get("services", {}).get("sacn_listener", True) is True:
-            script_map["sacn_listener"] = PROJECT_ROOT / "src" / "sacn" / "sacn_listener.py"
+    # --- NODE & SERVICE CONTROL ACTIONS ---
+    def start_node(self, name: str) -> tuple[bool, str]:
+        if name not in MANAGED_NODES:
+            return False, f"Unknown node '{name}'"
 
-        if name not in script_map:
-            self.log.warning(f"[INIT] Cannot restart unknown node: {name}")
-            return
+        script_path = self._get_node_script(name)
+        if not script_path or not script_path.exists():
+            return False, f"Script not found for '{name}'"
 
         with self._lock:
+            self.manually_stopped.discard(name)
             proc = self.processes.get(name)
             if proc and proc.poll() is None:
-                self.log.info(f"[INIT] Terminating '{name}' (PID {proc.pid}) for config update restart...")
+                return True, f"Node '{name}' is already running (PID {proc.pid})."
+
+            self.log.info(f"[INIT] Starting node '{name}'...")
+            self.processes[name] = self._spawn_node(name, script_path)
+            new_proc = self.processes.get(name)
+            if new_proc:
+                return True, f"Node '{name}' started (PID {new_proc.pid})."
+            return False, f"Failed to start node '{name}'."
+
+    def stop_node(self, name: str) -> tuple[bool, str]:
+        if name not in MANAGED_NODES:
+            return False, f"Unknown node '{name}'"
+
+        with self._lock:
+            self.manually_stopped.add(name)
+            proc = self.processes.get(name)
+            if proc and proc.poll() is None:
+                self.log.info(f"[INIT] Stopping node '{name}' (PID {proc.pid})...")
+                terminate_process_tree(proc)
+            self.processes[name] = None
+            return True, f"Node '{name}' stopped."
+
+    def restart_node(self, name: str) -> tuple[bool, str]:
+        """Safely restarts a single managed child node process."""
+        if name not in MANAGED_NODES:
+            self.log.warning(f"[INIT] Cannot restart unknown node: {name}")
+            return False, f"Unknown node '{name}'"
+
+        script_path = self._get_node_script(name)
+        if not script_path or not script_path.exists():
+            return False, f"Script not found for '{name}'"
+
+        with self._lock:
+            self.manually_stopped.discard(name)
+            proc = self.processes.get(name)
+            if proc and proc.poll() is None:
+                self.log.info(f"[INIT] Terminating '{name}' (PID {proc.pid}) for restart...")
                 terminate_process_tree(proc)
 
-            script_path = script_map[name]
-            if script_path.exists():
-                self.log.info(f"[INIT] Respawning '{name}' ({script_path})...")
-                self.processes[name] = self._spawn_node(name, script_path)
+            self.log.info(f"[INIT] Respawning '{name}' ({script_path})...")
+            self.processes[name] = self._spawn_node(name, script_path)
+            new_proc = self.processes.get(name)
+            if new_proc:
+                return True, f"Node '{name}' restarted (PID {new_proc.pid})."
+            return False, f"Failed to respawn '{name}'."
 
     def restart_full_system(self):
         """Executes a full stack teardown and process restart."""
-        self.log.warning("[INIT] Executing full system stack reload due to main_config change...")
+        self.log.warning("[INIT] Executing full system stack reload...")
         self.cleanup()
         if os.name != "nt":
             os._exit(0)
         else:
             os.execv(sys.executable, [sys.executable] + sys.argv)
+
+    def restart_systemd_service(self):
+        """Restarts lightshow.service via systemd if active, falling back to full stack reload."""
+        if os.name != "nt":
+            try:
+                res = subprocess.run(
+                    ["systemctl", "is-active", "--quiet", "lightshow.service"],
+                    capture_output=True,
+                )
+                if res.returncode == 0:
+                    self.log.warning("[INIT] Requesting systemd restart of 'lightshow.service'...")
+                    # Let systemd send SIGTERM to main.py so _sig_handler executes clean teardown
+                    restart_res = subprocess.run(
+                        ["sudo", "-n", "systemctl", "restart", "lightshow.service"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if restart_res.returncode == 0:
+                        return
+                    self.log.warning(
+                        f"[INIT] sudo systemctl restart failed ({restart_res.stderr.strip()}); exiting with code 1 for supervisor recovery."
+                    )
+                    self.cleanup()
+                    os._exit(1)
+            except Exception as e:
+                self.log.warning(f"[INIT] systemd service restart unavailable ({e}); falling back to process reload.")
+        self.restart_full_system()
 
     def _get_all_patched_universes(self) -> dict[int, list[int]]:
         """
@@ -608,10 +678,8 @@ class InitializerNode:
 
         self.log.info("\n[INIT] Commencing graceful shutdown of Initializer Node...")
 
-        # 1. Stop active show/macro threads first
         self.stop_active_output()
 
-        # 2. Terminate web_server, scheduler, and show_control while sacn_listener is still alive
         with self._lock:
             non_listener = [
                 (name, proc)
@@ -622,10 +690,8 @@ class InitializerNode:
             self.log.info(f"[INIT] Stopping {name} (PID {proc.pid})...")
             terminate_process_tree(proc)
 
-        # 3. Broadcast final blackout frames while sacn_listener can still act on them
         self.release_all_universes(force=True)
 
-        # 4. Gracefully terminate sacn_listener via SIGTERM so its finally: block drives GPIO low
         with self._lock:
             listener_proc = self.processes.get("sacn_listener")
         if listener_proc and listener_proc.poll() is None:
@@ -709,6 +775,55 @@ def make_ipc_handler(node: InitializerNode):
                 else:
                     self._send_json(400, {"error": f"Invalid host command '{action}'"})
 
+            elif self.path.startswith("/api/node/"):
+                parts = [p for p in self.path.split("/") if p]
+                # Expect ['api', 'node', '<name>', '<action>']
+                if len(parts) != 4:
+                    self._send_json(400, {"error": "Expected /api/node/<name>/<action>"})
+                    return
+
+                _, _, node_name, action = parts
+                node_name = node_name.lower()
+                action = action.lower()
+
+                if node_name not in MANAGED_NODES:
+                    self._send_json(404, {"error": f"Unknown node '{node_name}'"})
+                    return
+
+                if action not in ("start", "stop", "restart"):
+                    self._send_json(400, {"error": f"Unsupported node action '{action}'"})
+                    return
+
+                with node._lock:
+                    if node.current_state in (State.SHOW_RUNNING, State.PANIC):
+                        self._send_json(409, {
+                            "error": f"Cannot {action} '{node_name}' while system is in {node.current_state}."
+                        })
+                        return
+
+                if action == "start":
+                    ok, msg = node.start_node(node_name)
+                elif action == "stop":
+                    ok, msg = node.stop_node(node_name)
+                else:
+                    ok, msg = node.restart_node(node_name)
+
+                self._send_json(200 if ok else 500, {"status": "ok" if ok else "error", "message": msg})
+
+            elif self.path == "/api/service/restart":
+                with node._lock:
+                    if node.current_state in (State.SHOW_RUNNING, State.PANIC):
+                        self._send_json(409, {
+                            "error": f"Cannot restart service while system is in {node.current_state}."
+                        })
+                        return
+
+                self._send_json(200, {
+                    "status": "ok",
+                    "message": "Restarting LightShow service stack...",
+                })
+                threading.Timer(0.2, node.restart_systemd_service).start()
+
             elif self.path == "/api/config/reload":
                 config_type = str(data.get("config_type", "")).lower()
 
@@ -762,7 +877,7 @@ def main():
         try:
             if CONFIG_PATH.exists():
                 with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                    cfg = json.load(f) # (or json.load(f) in main.py)
+                    cfg = json.load(f)
                     return cfg.get("system", {}).get("log_level") or cfg.get("log_level", "INFO")
         except Exception:
             pass

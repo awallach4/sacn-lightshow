@@ -82,20 +82,21 @@ The `main_config.json` file contains system settings, including the paths to oth
 {
   "system": {
     "show_name": "Holiday Lightshow",
-    "playlist_name": "Winter 2026",       # Playlist in config/playlist.json to use
-    "schedule_name": "schedule",          # Schedule in config/schedule.json to use
+    "playlist_name": "Winter 2026",                                         # Playlist in config/playlist.json to use
+    "schedule_name": "schedule",                                            # Schedule in config/schedule.json to use
     "log_level": "INFO",
-    "services": {                         # Use this to disable services
+    "services": {                                                           # Use this to disable services
       "sacn_listener": true,
       "scheduler": true
     },
     "sync": {
-      "lead_time_s": 1.0,        # How long to wait after services are ready before starting the track
-      "ready_timeout_s": 60,     # How long to wait maximum before lights/sound are ready to run
-      "end_grace_s": 15          # How long to let lights run past the end of sound before terminating
+      "lead_time_s": 1.0,                                                   # How long to wait after services are ready before starting the track
+      "ready_timeout_s": 60,                                                # How long to wait maximum before lights/sound are ready to run
+      "end_grace_s": 15                                                     # How long to let lights run past the end of sound before terminating
     },
     "network": {
-      "sacn_universe": 11,  # Starting universe
+      "bind_address": 10.101.1.10                                           # IP Address to bind to multicast
+      "sacn_universe": 11,                                                  # Starting universe
       "priority_normal": 100,
       "priority_panic": 200,
       "multicast": true
@@ -272,7 +273,7 @@ Manually control patched channels with this keypad interface! The console output
 - Sneak - n or N on keyboard, release selection (or all if not specified) to background value
 - Home - Unimplemented
 - Select Last - Ctrl + L or Ctrl + l, reselect previous selection
-- Select Active - Ctrl + A or Ctrl + a, select all channels that are set above 0
+- Select Manual - Ctrl + M or Ctrl + m, select all channels that are set above 0, excluding show data
 - Enter - Enter or Return, execute the command
 - Undo - Ctrl + Z or Ctrl + z, undo the last command (works for all commands this session)
 - Chan Check - Alt + 5, enter channel check mode (e.g. 1 At Full Chan Check Enter), clears on any key besides Next or Last

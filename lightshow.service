@@ -5,14 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=pi
-Group=pi
+User=root
+Group=root
 WorkingDirectory=/home/pi/sacn-lightshow
 ExecStart=/home/pi/sacn-lightshow/.venv/bin/python3 src/main.py
-
-CapabilityBoundingSet=CAP_SYS_RAWIO CAP_DAC_OVERRIDE CAP_SYS_BOOT
-AmbientCapabilities=CAP_SYS_RAWIO CAP_DAC_OVERRIDE CAP_SYS_BOOT
-NoNewPrivileges=false
 
 # Restart policy: Always restart on crash, wait 3s before retry
 Restart=always

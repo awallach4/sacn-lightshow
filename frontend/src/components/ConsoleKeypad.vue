@@ -6,6 +6,7 @@
         :key="btn.label"
         :class="['key-btn', btn.type]"
         :disabled="btn.value === 'UNDO' && historyStack.length === 0"
+        @mousedown.prevent
         @click="onButtonClick($event, btn.value)"
       >
         {{ btn.label }}
@@ -53,7 +54,7 @@ const buttons = [
   { label: '2', value: '2', type: 'num' },
   { label: '3', value: '3', type: 'num' },
   { label: 'Full', value: 'FULL', type: 'syntax' },
-  { label: 'Select Active', value: 'SELECTACTIVE', type: 'action small' },
+  { label: 'Select Manual', value: 'SELECTMANUAL', type: 'action small' },
   { label: 'Next', value: 'NEXT', type: 'action right' },
 
   { label: 'Clear', value: 'CLEAR', type: 'clear' },

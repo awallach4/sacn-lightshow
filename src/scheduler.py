@@ -80,7 +80,8 @@ class SchedulerNode:
         return {}
 
     _VALID_DAYS = frozenset({
-        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "weekdays", "weekends", "all",
     })
 
     def _validate_schedule_matrix(self, schedule_data: dict) -> None:
@@ -95,8 +96,8 @@ class SchedulerNode:
         for day_key, times in matrix.items():
             if day_key not in self._VALID_DAYS:
                 self.log.warning(
-                    f"[SCHEDULER] Invalid weekday key {day_key!r} in '{schedule_name}' "
-                    "(must be lowercase, e.g. 'monday')."
+                    f"[SCHEDULER] Invalid day key {day_key!r} in '{schedule_name}' "
+                    "(expected lowercase weekday name, 'weekdays', 'weekends', or 'all')."
                 )
             if not isinstance(times, dict):
                 self.log.warning(
@@ -162,7 +163,18 @@ class SchedulerNode:
 
                 # Load latest schedule matrix (cached by mtime)
                 schedule_data = self._get_schedule_data()
-                day_schedule = (schedule_data.get(schedule_name) or {}).get(day_name) or {}
+                matrix = schedule_data.get(schedule_name) or {}
+
+                # Merge matching day buckets from least to most specific:
+                # all -> weekdays/weekends -> specific weekday (e.g. "friday")
+                is_weekend = now.weekday() >= 5  # 5 = Saturday, 6 = Sunday
+                group_key = "weekends" if is_weekend else "weekdays"
+
+                day_schedule = {}
+                for bucket in ("all", group_key, day_name):
+                    entries = matrix.get(bucket)
+                    if isinstance(entries, dict):
+                        day_schedule.update(entries)
 
                 # Check if current minute key exists in schedule
                 if time_key in day_schedule and day_schedule[time_key] is not None:

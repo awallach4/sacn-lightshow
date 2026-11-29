@@ -19,7 +19,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { onMounted, onUnmounted, nextTick } from 'vue'
 import { useCommandParser } from '@/utils/useCommandParser'
 import { useSeoMeta } from '@unhead/vue'
 
@@ -33,10 +33,10 @@ const onKeyDown = (e: KeyboardEvent) => {
   if (isCmdOrCtrl) {
     const key = e.key.toLowerCase()
 
-    if (key === 'a' || e.code === 'KeyA') {
+    if (key === 'm' || e.code === 'KeyM') {
       e.preventDefault()
       e.stopPropagation()
-      handleKeyPress('SELECTACTIVE')
+      handleKeyPress('SELECTMANUAL')
     } else if (key === 'l' || e.code === 'KeyL') {
       e.preventDefault()
       e.stopPropagation()
@@ -107,8 +107,12 @@ const onKeyDown = (e: KeyboardEvent) => {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener('keydown', onKeyDown)
+  await nextTick()
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur()
+  }
   loadPatchConfig()
 })
 onUnmounted(() => window.removeEventListener('keydown', onKeyDown))
@@ -203,7 +207,7 @@ useSeoMeta({
   }
 
   .console-root {
-    height: 100dvh;
+    height: 90dvh;
     padding: 8px;
   }
 

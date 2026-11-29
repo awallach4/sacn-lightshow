@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useToast } from '@nuxt/ui/runtime/composables/useToast.js'
 import { useSeoMeta } from '@unhead/vue'
-import { ref, reactive, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, watch } from 'vue'
 
 const toast = useToast()
 
@@ -13,11 +13,10 @@ const isBackendConnected = ref<boolean>(true)
 const system_state = ref<string>('')
 
 const node_status = ref<Record<string, boolean>>({
-  'sACN Transmitter': false,
-  'Audio Playback': false,
+  'sACN Listener': false,
   'Show Control': false,
   Scheduler: false,
-  'Web Controls': false,
+  'Web Backend': false,
 })
 
 const current_song = ref('')
@@ -33,14 +32,33 @@ const isMacroLoading = reactive<Record<string, boolean>>({
 })
 
 const isHostLoading = reactive<Record<string, boolean>>({
+  restart_service: false,
   reboot: false,
   shutdown: false,
 })
 
+const isNodeRestarting = reactive<Record<string, boolean>>({})
+
 const selected_playlist = ref<string>('')
 const playlists = ref<string[]>([])
 
+// Log Viewer State
+const logNodes = ['main', 'web', 'scheduler', 'sacn_listener', 'show_control']
+const selectedLogNode = ref<string>('main')
+const logContent = ref<string>('Loading logs...')
+const isLogAutoRefresh = ref<boolean>(true)
+const isLogWrap = ref<boolean>(false)
+const isLogLoading = ref<boolean>(false)
+const logViewerRef = ref<HTMLElement | null>(null)
+
 let pollInterval: ReturnType<typeof setInterval> | null = null
+let logPollInterval: ReturnType<typeof setInterval> | null = null
+
+const restartableNodeSlug: Record<string, string> = {
+  'sACN Listener': 'sacn_listener',
+  Scheduler: 'scheduler',
+  'Web Backend': 'web_server',
+}
 
 const loadPlaylistConfig = async () => {
   try {
@@ -54,7 +72,6 @@ const loadPlaylistConfig = async () => {
       selected_playlist.value = playlists.value[0] || ''
     }
   } catch {
-    // Quiet handling when dev server is offline
     toast.add({ title: 'Error', description: 'Failed to fetch playlist.json', color: 'error' })
   }
 }
@@ -81,8 +98,92 @@ const fetchTelemetry = async () => {
     }
     isBackendConnected.value = true
   } catch {
-    // Quietly catch network drops to avoid flooding the console
     isBackendConnected.value = false
+  }
+}
+
+const fetchLogs = async (manual = false) => {
+  if (manual) isLogLoading.value = true
+  try {
+    const res = await fetch(`/api/logs/${selectedLogNode.value}?lines=200`)
+    if (!res.ok) return
+    const data = await res.json()
+    const wasAtBottom =
+      !logViewerRef.value ||
+      logViewerRef.value.scrollHeight -
+        logViewerRef.value.scrollTop -
+        logViewerRef.value.clientHeight <
+        40
+
+    logContent.value = data.content || '[Log file is empty]'
+
+    if (wasAtBottom && logViewerRef.value) {
+      requestAnimationFrame(() => {
+        if (logViewerRef.value) {
+          logViewerRef.value.scrollTop = logViewerRef.value.scrollHeight
+        }
+      })
+    }
+  } catch {
+    // Quietly ignore transient network drops
+  } finally {
+    if (manual) isLogLoading.value = false
+  }
+}
+
+const downloadLog = (target: string) => {
+  window.open(`/api/logs/${target}/download`, '_blank')
+}
+
+const restartNode = async (displayLabel: string) => {
+  const slug = restartableNodeSlug[displayLabel]
+  if (!slug) return
+
+  isNodeRestarting[displayLabel] = true
+  try {
+    const res = await fetch(`/api/node/${slug}/restart`, { method: 'POST' })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || `Server returned status ${res.status}`)
+
+    toast.add({
+      title: 'Node Restarted',
+      description: data.message || `${displayLabel} restarted.`,
+      color: 'success',
+    })
+    await fetchTelemetry()
+  } catch (err) {
+    toast.add({
+      title: 'Restart Failed',
+      description: `${err}`,
+      color: 'error',
+    })
+  } finally {
+    isNodeRestarting[displayLabel] = false
+  }
+}
+
+const restartServiceStack = async () => {
+  if (!confirm('Restart the LightShow service stack?')) return
+
+  isHostLoading.restart_service = true
+  try {
+    const res = await fetch('/api/service/restart', { method: 'POST' })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.error || `Server returned status ${res.status}`)
+
+    toast.add({
+      title: 'Service Restarting',
+      description: data.message || 'LightShow service stack is restarting...',
+      color: 'warning',
+    })
+  } catch (err) {
+    toast.add({
+      title: 'Service Restart Failed',
+      description: `${err}`,
+      color: 'error',
+    })
+  } finally {
+    isHostLoading.restart_service = false
   }
 }
 
@@ -163,8 +264,7 @@ const executeHostAction = async (cmd: 'reboot' | 'shutdown') => {
       description: `Pi is executing ${cmd}...`,
       color: 'warning',
     })
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  } catch (err) {
+  } catch {
     toast.add({
       title: 'Host Action Failed',
       description: `Could not trigger host ${cmd}.`,
@@ -175,14 +275,23 @@ const executeHostAction = async (cmd: 'reboot' | 'shutdown') => {
   }
 }
 
+watch(selectedLogNode, () => {
+  fetchLogs(true)
+})
+
 onMounted(() => {
   loadPlaylistConfig()
   fetchTelemetry()
+  fetchLogs(true)
   pollInterval = setInterval(fetchTelemetry, 1000)
+  logPollInterval = setInterval(() => {
+    if (isLogAutoRefresh.value) fetchLogs(false)
+  }, 2500)
 })
 
 onUnmounted(() => {
   if (pollInterval) clearInterval(pollInterval)
+  if (logPollInterval) clearInterval(logPollInterval)
 })
 
 useSeoMeta({
@@ -195,7 +304,7 @@ useSeoMeta({
   <UPage>
     <UPageHero title="Dashboard" :ui="{ title: 'mx-0! text-left' }" />
 
-    <UPageSection :ui="{ container: 'pt-0!' }">
+    <UPageSection :ui="{ container: 'pt-0! space-y-6' }">
       <UPageGrid class="grid-cols-1 sm:grid-cols-2 lg:grid-cols-2">
         <!-- Show Status -->
         <UPageCard title="Show Status" variant="subtle">
@@ -209,15 +318,48 @@ useSeoMeta({
           </UBadge>
           <div v-for="(value, key) in node_status" :key="key">
             <div
-              class="flex justify-between items-center py-1 px-4 rounded-lg my-1 text-neutral-200"
-              :class="isBackendConnected && value ? 'bg-green-800/80' : 'bg-red-800/80'"
+              class="flex justify-between items-center py-1 px-3 rounded-lg my-1 text-neutral-200"
+              :class="{
+                'bg-green-800/80': isBackendConnected && value,
+                'bg-gray-800/80':
+                  key === 'Show Control' &&
+                  system_state !== 'SHOW_RUNNING' &&
+                  isBackendConnected &&
+                  !value,
+                'bg-red-800/80':
+                  !isBackendConnected ||
+                  (!value && key !== 'Show Control') ||
+                  (key === 'Show Control' && system_state === 'SHOW_RUNNING' && !value),
+              }"
             >
-              <span>{{ key }}</span>
-              <UIcon
-                :name="
-                  isBackendConnected && value ? 'i-lucide-circle-check' : 'i-lucide-octagon-alert'
+              <div class="flex items-center gap-2">
+                <UIcon
+                  :name="
+                    isBackendConnected && value
+                      ? 'i-lucide-circle-check'
+                      : system_state !== 'SHOW_RUNNING' && key === 'Show Control'
+                        ? 'i-lucide-circle-dashed'
+                        : 'i-lucide-octagon-alert'
+                  "
+                />
+                <span>{{ key }}</span>
+              </div>
+              <UButton
+                v-if="restartableNodeSlug[key]"
+                size="xs"
+                color="neutral"
+                variant="soft"
+                icon="i-lucide-rotate-cw"
+                :loading="isNodeRestarting[key]"
+                :disabled="
+                  !isBackendConnected ||
+                  system_state === 'SHOW_RUNNING' ||
+                  system_state === 'PANIC' ||
+                  (system_state === 'STATIC_ON' && key === 'sACN Listener')
                 "
-              />
+                @click="restartNode(String(key))"
+              >
+              </UButton>
             </div>
           </div>
           <span>System State:</span>
@@ -256,13 +398,25 @@ useSeoMeta({
         </UPageCard>
 
         <!-- Show Macros -->
-        <UPageCard title="Show Macros" variant="subtle">
-          <USelect
-            v-model="selected_playlist"
-            :items="playlists"
-            placeholder="Select a Playlist"
-            :disabled="system_state === 'SHOW_RUNNING' || system_state === 'PANIC'"
-          />
+        <UPageCard title="Show Macros" variant="subtle" class="items-start">
+          <div class="w-full flex flex-row justify-between gap-3">
+            <USelect
+              v-model="selected_playlist"
+              :items="playlists"
+              placeholder="Select a Playlist"
+              class="w-full"
+              color="neutral"
+              :disabled="system_state === 'SHOW_RUNNING' || system_state === 'PANIC'"
+            />
+            <UButton
+              icon="i-lucide-rotate-cw"
+              :disabled="!isBackendConnected"
+              variant="outline"
+              color="neutral"
+              class="px-2"
+              @click="loadPlaylistConfig()"
+            />
+          </div>
           <UButton
             class="justify-center text-neutral-900 h-8"
             :loading="isMacroLoading.start_show"
@@ -309,7 +463,7 @@ useSeoMeta({
 
         <!-- Host Control -->
         <UPageCard title="Host Control" variant="subtle">
-          <div class="flex flex-col justify-between gap-4">
+          <div class="flex flex-col justify-between gap-3">
             <UButton
               color="warning"
               class="justify-center text-neutral-900 h-8"
@@ -329,6 +483,17 @@ useSeoMeta({
               Reset Panic
             </UButton>
             <UButton
+              color="info"
+              class="justify-center text-neutral-900 h-8"
+              :loading="isHostLoading.restart_service"
+              :disabled="
+                !isBackendConnected || system_state === 'SHOW_RUNNING' || system_state === 'PANIC'
+              "
+              @click="restartServiceStack()"
+            >
+              Restart LightShow Service
+            </UButton>
+            <UButton
               color="neutral"
               class="justify-center h-8"
               :loading="isHostLoading.reboot"
@@ -344,6 +509,82 @@ useSeoMeta({
             >
               Shutdown Host
             </UButton>
+          </div>
+        </UPageCard>
+        <UPageCard
+          title="System Logs"
+          variant="subtle"
+          class="col-span-full"
+          :ui="{ root: 'min-w-0 overflow-hidden', container: 'min-w-0', body: 'min-w-0' }"
+        >
+          <div class="flex flex-col gap-2 mb-3 min-w-0">
+            <!-- Row 1: Node dropdown + Refresh -->
+            <div class="flex items-center gap-2 min-w-0">
+              <USelect v-model="selectedLogNode" :items="logNodes" class="flex-1 min-w-0" />
+              <UButton
+                size="sm"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-rotate-cw"
+                :loading="isLogLoading"
+                @click="fetchLogs(true)"
+              >
+                <span class="hidden sm:inline">Refresh</span>
+              </UButton>
+            </div>
+
+            <!-- Row 2: Live toggle, Wrap toggle, Download single, Download zip -->
+            <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 min-w-0">
+              <UButton
+                size="sm"
+                :color="isLogAutoRefresh ? 'success' : 'neutral'"
+                :variant="isLogAutoRefresh ? 'soft' : 'outline'"
+                class="justify-center"
+                @click="isLogAutoRefresh = !isLogAutoRefresh"
+              >
+                {{ isLogAutoRefresh ? 'Live: ON' : 'Live: OFF' }}
+              </UButton>
+              <UButton
+                size="sm"
+                color="neutral"
+                :variant="isLogWrap ? 'soft' : 'outline'"
+                class="justify-center"
+                @click="isLogWrap = !isLogWrap"
+              >
+                {{ isLogWrap ? 'Wrap: ON' : 'Wrap: OFF' }}
+              </UButton>
+              <UButton
+                size="sm"
+                color="neutral"
+                variant="outline"
+                icon="i-lucide-download"
+                class="justify-center min-w-0"
+                @click="downloadLog(selectedLogNode)"
+              >
+                <span class="truncate">{{ selectedLogNode }}.log</span>
+              </UButton>
+              <UButton
+                size="sm"
+                color="primary"
+                variant="soft"
+                icon="i-lucide-archive"
+                class="justify-center min-w-0"
+                @click="downloadLog('all')"
+              >
+                <span>All (.zip)</span>
+              </UButton>
+            </div>
+          </div>
+
+          <div
+            ref="logViewerRef"
+            role="log"
+            :class="[
+              'w-full max-w-full rounded-lg border border-neutral-800 bg-neutral-950 p-2.5 sm:p-3 text-[11px] sm:text-xs leading-relaxed font-mono text-neutral-200 h-64 sm:h-80 overflow-y-auto',
+              isLogWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre overflow-x-auto',
+            ]"
+          >
+            {{ logContent }}
           </div>
         </UPageCard>
       </UPageGrid>

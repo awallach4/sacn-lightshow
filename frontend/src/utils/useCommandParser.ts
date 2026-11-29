@@ -21,7 +21,7 @@ export type ControlKey =
   | 'REMDIM'
   | 'HOME'
   | 'SELECTLAST'
-  | 'SELECTACTIVE'
+  | 'SELECTMANUAL'
   | 'NEXT'
   | 'LAST'
   | 'ADDRESS'
@@ -58,6 +58,8 @@ export interface UseCommandParserReturn {
   handleKeyPress: (key: ConsoleKey) => void
   evaluateCommand: (rawCmd: string) => void
   saveHistorySnapshot: () => void
+  macroLevels: Ref<ChannelState>
+  showLevels: Ref<ChannelState>
 }
 
 // --- GLOBAL REACTIVE STATE ---
@@ -77,7 +79,12 @@ const isCommandCompleted = ref<boolean>(false)
 const isAddressMode = ref<boolean>(false)
 const isChanCheckMode = ref<boolean>(false)
 const chanCheckLevel = ref<number>(100)
+const macroLevels = ref<ChannelState>({})
+const showLevels = ref<ChannelState>({})
 let lastFullClickTime = 0
+let localSyncRevision = 0
+let suppressRemoteSync = false
+let activeSyncSubscribers = 0
 
 const toast = useToast()
 
@@ -88,16 +95,15 @@ export function useCommandParser(): UseCommandParserReturn {
   const patchConfig = ref<PatchConfig | null>(null)
 
   // Initialize reactive channel levels dynamically based on patch contents
+  // without broadcasting an empty frame that would wipe an active remote session
   const syncChannelLevelsFromPatch = (patch: PatchConfig) => {
     const nextLevels: ChannelState = {}
     const channelsSet = new Set<number>()
 
     if (patch.patch) {
-      // Iterate over every universe key ("1", "2", etc.)
       Object.values(patch.patch).forEach((universeData) => {
         if (!universeData.devices) return
 
-        // Collect device IDs (channels) mapped within this universe
         Object.keys(universeData.devices).forEach((deviceIdStr) => {
           const channelNum = parseInt(deviceIdStr, 10)
           if (!isNaN(channelNum)) {
@@ -107,17 +113,100 @@ export function useCommandParser(): UseCommandParserReturn {
       })
     }
 
-    // Preserve existing active levels for patched channels or default to 0
     const sortedChannels = Array.from(channelsSet).sort((a, b) => a - b)
     sortedChannels.forEach((chan) => {
       nextLevels[chan] = channelLevels.value[chan] ?? 0
     })
 
+    suppressRemoteSync = true
     channelLevels.value = nextLevels
   }
 
-  // Fetch active patch configuration from backend
+  const applyRemoteConsoleState = (remote: {
+    revision?: number
+    channelLevels?: Record<string, number>
+    addressLevels?: Record<string, number>
+    isManual?: Record<string, boolean>
+    macroLevels?: Record<string, number>
+    showLevels?: Record<string, number>
+  }) => {
+    // Always sync live external sACN sources (All ON macro & running show)
+    const nextMacro: ChannelState = {}
+    Object.entries(remote.macroLevels ?? {}).forEach(([k, v]) => {
+      const ch = parseInt(k, 10)
+      const lvl = Number(v ?? 0)
+      if (!isNaN(ch) && lvl > 0) nextMacro[ch] = lvl
+    })
+    macroLevels.value = nextMacro
+
+    const nextShow: ChannelState = {}
+    Object.entries(remote.showLevels ?? {}).forEach(([k, v]) => {
+      const ch = parseInt(k, 10)
+      const lvl = Number(v ?? 0)
+      if (!isNaN(ch) && lvl > 0) nextShow[ch] = lvl
+    })
+    showLevels.value = nextShow
+
+    const rev = Number(remote.revision ?? 0)
+    if (rev !== 0 && rev <= localSyncRevision) return
+    if (rev === 0 && localSyncRevision === 0) return
+
+    suppressRemoteSync = true
+    try {
+      localSyncRevision = rev
+
+      const nextChannels: ChannelState = {}
+      const knownKeys = getChannelKeys(channelLevels.value)
+      const remoteChans = remote.channelLevels ?? {}
+
+      if (knownKeys.length > 0) {
+        knownKeys.forEach((ch) => {
+          nextChannels[ch] = Number(remoteChans[String(ch)] ?? 0)
+        })
+      } else {
+        Object.entries(remoteChans).forEach(([k, v]) => {
+          const ch = parseInt(k, 10)
+          if (!isNaN(ch)) nextChannels[ch] = Number(v ?? 0)
+        })
+      }
+
+      const nextManual: ManualState = {}
+      Object.entries(remote.isManual ?? {}).forEach(([k, v]) => {
+        const ch = parseInt(k, 10)
+        if (!isNaN(ch) && v) nextManual[ch] = true
+      })
+
+      const nextAddresses: AddressState = {}
+      Object.entries(remote.addressLevels ?? {}).forEach(([addr, lvl]) => {
+        const numLvl = Number(lvl ?? 0)
+        if (numLvl > 0) nextAddresses[addr] = numLvl
+      })
+
+      channelLevels.value = nextChannels
+      isManual.value = nextManual
+      addressLevels.value = nextAddresses
+      isAddressMode.value = Object.keys(nextAddresses).length > 0
+    } finally {
+      Promise.resolve().then(() => {
+        suppressRemoteSync = false
+      })
+    }
+  }
+
+  const pollRemoteConsoleState = async (): Promise<void> => {
+    try {
+      const res = await fetch('/api/sacn/state')
+      if (!res.ok) return
+      const data = await res.json()
+      applyRemoteConsoleState(data)
+    } catch {
+      // Quietly ignore transient network drops
+    }
+  }
+
+  // Fetch active patch configuration from backend, then hydrate shared console state
   const loadPatchConfig = async (): Promise<void> => {
+    suppressRemoteSync = true
     try {
       const res = await fetch('/api/config/patch')
       if (!res.ok) return
@@ -126,40 +215,63 @@ export function useCommandParser(): UseCommandParserReturn {
 
       patchConfig.value = parsed
       syncChannelLevelsFromPatch(parsed)
+      await pollRemoteConsoleState()
     } catch {
       toast.add({ title: 'Error', description: 'Failed to fetch patch.json.', color: 'error' })
+    } finally {
+      Promise.resolve().then(() => {
+        suppressRemoteSync = false
+      })
     }
   }
 
   // Stream current level state resolved through patch schema to Flask backend (Priority 50)
   const transmitSacnFrame = async (): Promise<void> => {
-    if (!patchConfig.value) return
+    if (!patchConfig.value || suppressRemoteSync) return
 
     const dmxFrame = resolvePatchOutput(patchConfig.value, channelLevels.value, addressLevels.value)
 
     try {
-      await fetch('/api/sacn/stream', {
+      const res = await fetch('/api/sacn/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           priority: 50,
           source: 'Console UI',
           frame: dmxFrame,
+          ui_state: {
+            channelLevels: channelLevels.value,
+            addressLevels: addressLevels.value,
+            isManual: isManual.value,
+          },
         }),
       })
+      if (res.ok) {
+        const ack = await res.json()
+        if (typeof ack.revision === 'number' && ack.revision > localSyncRevision) {
+          localSyncRevision = ack.revision
+        }
+      }
     } catch {
       // Quiet handling for dev server disconnects
     }
   }
 
-  // Automatically transmit sACN output frame whenever levels update
+  // Automatically transmit sACN output frame whenever local levels update
   watch(
-    [channelLevels, addressLevels],
+    [channelLevels, addressLevels, isManual],
     () => {
+      if (suppressRemoteSync) return
       transmitSacnFrame()
     },
     { deep: true },
   )
+
+  // Start background multi-device sync poller once across composable consumers
+  if (typeof window !== 'undefined' && activeSyncSubscribers === 0) {
+    activeSyncSubscribers++
+    setInterval(pollRemoteConsoleState, 1000)
+  }
 
   const getChannelKeys = (map: ChannelState): number[] => {
     return Object.keys(map)
@@ -1195,7 +1307,7 @@ export function useCommandParser(): UseCommandParserReturn {
       return
     }
 
-    if (key === 'SELECTACTIVE') {
+    if (key === 'SELECTMANUAL') {
       const allChannels = getChannelKeys(channelLevels.value)
       const activeChans: number[] = allChannels.filter(
         (chan: number) => (channelLevels.value[chan] ?? 0) > 0,
@@ -1233,5 +1345,7 @@ export function useCommandParser(): UseCommandParserReturn {
     handleKeyPress,
     evaluateCommand,
     saveHistorySnapshot,
+    macroLevels,
+    showLevels,
   }
 }

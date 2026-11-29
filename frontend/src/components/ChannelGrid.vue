@@ -5,8 +5,8 @@
       :key="chan"
       :class="[
         'tombstone',
+        getChannelSourceClass(Number(chan)),
         {
-          manual: isManual[Number(chan)],
           selected: selectedChannels.includes(Number(chan)),
         },
       ]"
@@ -16,7 +16,7 @@
         <span class="chan-num">{{ chan }}</span>
       </div>
       <div class="chan-val">
-        {{ val === 100 ? 'FL' : val === 0 && isManual[Number(chan)] ? '0' : val === 0 ? '' : val }}
+        {{ formatChannelDisplay(Number(chan), val) }}
       </div>
     </div>
     <!-- Ghost Address Tombstones -->
@@ -40,6 +40,8 @@ import { computed } from 'vue'
 
 const {
   channelLevels,
+  macroLevels,
+  showLevels,
   selectedChannels,
   selectedAddresses,
   addressLevels,
@@ -47,6 +49,28 @@ const {
   handleKeyPress,
   commandText,
 } = useCommandParser()
+
+const getEffectiveLevel = (chan: number, manualVal: number): number => {
+  if (isManual.value[chan]) return manualVal
+  const showVal = showLevels.value[chan] ?? 0
+  const macroVal = macroLevels.value[chan] ?? 0
+  return Math.max(manualVal, showVal, macroVal)
+}
+
+const getChannelSourceClass = (chan: number): string => {
+  if (isManual.value[chan]) return 'manual'
+  if ((showLevels.value[chan] ?? 0) > 0) return 'source-show'
+  if ((macroLevels.value[chan] ?? 0) > 0) return 'source-macro'
+  return ''
+}
+
+const formatChannelDisplay = (chan: number, manualVal: number): string => {
+  const effective = getEffectiveLevel(chan, manualVal)
+  if (effective === 100) return 'FL'
+  if (effective === 0 && isManual.value[chan]) return '0'
+  if (effective === 0) return ''
+  return String(effective)
+}
 
 const onTombstoneClick = (chan: number) => {
   const line = commandText.value.trim()
@@ -107,7 +131,7 @@ const ghostAddresses = computed(() => {
   border: 1px solid #27272a;
   border-radius: 6px;
   width: 100%;
-  height: auto;
+  height: 30vh;
   box-sizing: border-box;
 }
 
@@ -136,7 +160,7 @@ const ghostAddresses = computed(() => {
 }
 
 .tombstone.selected {
-  border-color: #3b82f6;
+  border-color: #eab308;
   box-shadow: 0 0 6px rgba(59, 130, 246, 0.4);
 }
 
@@ -197,6 +221,18 @@ const ghostAddresses = computed(() => {
 
 .ghost-tombstone .chan-val {
   color: #ff0000;
+}
+
+.tombstone.manual .chan-val {
+  color: #ff0000;
+}
+
+.tombstone.source-show .chan-val {
+  color: #c084fc;
+}
+
+.tombstone.source-macro .chan-val {
+  color: #facc15;
 }
 
 /* Mobile adjustment (< 640px) */
