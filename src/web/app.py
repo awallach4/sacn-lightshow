@@ -242,7 +242,7 @@ def restart_service():
 # -------------------------------------------------------------------
 # Live Log Viewer & Download Endpoints
 # -------------------------------------------------------------------
-ALLOWED_LOG_NODES = ("main", "web", "scheduler", "sacn_listener", "show_control", "sacn_transmitter", "audio_playback")
+ALLOWED_LOG_NODES = ("main", "web", "scheduler", "sacn_listener", "show_control", "sacn_transmitter", "audio")
 
 
 @app.route("/api/logs", methods=["GET"])

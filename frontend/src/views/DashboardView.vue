@@ -50,7 +50,7 @@ const logNodes = [
   'sacn_listener',
   'show_control',
   'sacn_transmitter',
-  'audio_playback',
+  'audio',
 ]
 const selectedLogNode = ref<string>('main')
 const logContent = ref<string>('Loading logs...')
