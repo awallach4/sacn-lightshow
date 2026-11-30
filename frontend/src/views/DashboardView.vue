@@ -43,7 +43,15 @@ const selected_playlist = ref<string>('')
 const playlists = ref<string[]>([])
 
 // Log Viewer State
-const logNodes = ['main', 'web', 'scheduler', 'sacn_listener', 'show_control']
+const logNodes = [
+  'main',
+  'web',
+  'scheduler',
+  'sacn_listener',
+  'show_control',
+  'sacn_transmitter',
+  'audio_playback',
+]
 const selectedLogNode = ref<string>('main')
 const logContent = ref<string>('Loading logs...')
 const isLogAutoRefresh = ref<boolean>(true)
