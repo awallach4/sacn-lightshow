@@ -143,25 +143,30 @@ const downloadLog = (target: string) => {
   window.open(`/api/logs/${target}/download`, '_blank')
 }
 
-const restartNode = async (displayLabel: string) => {
+const restartNode = async (displayLabel: string, action: 'stop' | 'start' | 'restart') => {
   const slug = restartableNodeSlug[displayLabel]
   if (!slug) return
 
   isNodeRestarting[displayLabel] = true
   try {
-    const res = await fetch(`/api/node/${slug}/restart`, { method: 'POST' })
+    const res = await fetch(`/api/node/${slug}/${action}`, { method: 'POST' })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(data.error || `Server returned status ${res.status}`)
 
     toast.add({
-      title: 'Node Restarted',
+      title:
+        action === 'restart'
+          ? 'Node Restarted'
+          : action === 'start'
+            ? 'Node Started'
+            : 'Node Stopped',
       description: data.message || `${displayLabel} restarted.`,
       color: 'success',
     })
     await fetchTelemetry()
   } catch (err) {
     toast.add({
-      title: 'Restart Failed',
+      title: 'Node Action Failed',
       description: `${err}`,
       color: 'error',
     })
@@ -352,22 +357,39 @@ useSeoMeta({
                 />
                 <span>{{ key }}</span>
               </div>
-              <UButton
-                v-if="restartableNodeSlug[key]"
-                size="xs"
-                color="neutral"
-                variant="soft"
-                icon="i-lucide-rotate-cw"
-                :loading="isNodeRestarting[key]"
-                :disabled="
-                  !isBackendConnected ||
-                  system_state === 'SHOW_RUNNING' ||
-                  system_state === 'PANIC' ||
-                  (system_state === 'STATIC_ON' && key === 'sACN Listener')
-                "
-                @click="restartNode(String(key))"
-              >
-              </UButton>
+              <div class="flex flex-row justify-end gap-2">
+                <UButton
+                  v-if="restartableNodeSlug[key]"
+                  size="xs"
+                  color="neutral"
+                  variant="soft"
+                  icon="i-lucide-rotate-cw"
+                  :loading="isNodeRestarting[key]"
+                  :disabled="
+                    !isBackendConnected ||
+                    !value ||
+                    system_state === 'SHOW_RUNNING' ||
+                    system_state === 'PANIC' ||
+                    (system_state === 'STATIC_ON' && key === 'sACN Listener')
+                  "
+                  @click="restartNode(String(key), 'restart')"
+                />
+                <UButton
+                  v-if="restartableNodeSlug[key] && key !== 'Web Backend'"
+                  size="xs"
+                  color="neutral"
+                  variant="soft"
+                  :icon="value ? 'i-lucide-square' : 'i-lucide-play'"
+                  :loading="isNodeRestarting[key]"
+                  :disabled="
+                    !isBackendConnected ||
+                    system_state === 'SHOW_RUNNING' ||
+                    system_state === 'PANIC' ||
+                    (system_state === 'STATIC_ON' && key === 'sACN Listener')
+                  "
+                  @click="restartNode(String(key), value ? 'stop' : 'start')"
+                />
+              </div>
             </div>
           </div>
           <span>System State:</span>
