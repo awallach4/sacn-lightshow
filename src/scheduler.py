@@ -107,13 +107,17 @@ class SchedulerNode:
             for time_key in times:
                 if (
                     not isinstance(time_key, str)
-                    or len(time_key) != 4
+                    or len(time_key) != 6
                     or not time_key.isdigit()
-                    or not (0 <= int(time_key[:2]) <= 23 and 0 <= int(time_key[2:]) <= 59)
+                    or not (
+                        0 <= int(time_key[:2]) <= 23
+                        and 0 <= int(time_key[2:4]) <= 59
+                        and 0 <= int(time_key[4:6]) <= 59
+                    )
                 ):
                     self.log.warning(
                         f"[SCHEDULER] Invalid time key {time_key!r} under '{day_key}' "
-                        "(expected 4-digit 24h HHMM format, e.g. '2003')."
+                        "(expected 6-digit 24h HHMMSS format, e.g. '200300')."
                     )
 
     def _get_schedule_data(self) -> dict:
@@ -149,7 +153,7 @@ class SchedulerNode:
             try:
                 now = datetime.now()
                 day_name = now.strftime("%A").lower()  # e.g. "wednesday"
-                time_key = now.strftime("%H%M")         # e.g. "2003"
+                time_key = now.strftime("%H%M%S")         # e.g. "2003"
                 event_id = f"{day_name}_{time_key}"
 
                 # Query Initializer status
@@ -158,7 +162,7 @@ class SchedulerNode:
 
                 # Do not execute scheduled items during emergency PANIC
                 if current_state == "PANIC":
-                    time.sleep(5.0)
+                    time.sleep(2.0)
                     continue
 
                 # Load latest schedule matrix (cached by mtime)
@@ -200,7 +204,7 @@ class SchedulerNode:
                                     f"running (now playing: {now_playing})."
                                 )
                                 self.last_triggered_event = event_id
-                                time.sleep(5.0)
+                                time.sleep(0.5)
                                 continue
                             success = query_initializer_api("/api/show/start", {"playlist": action_target}, self.log)
 
@@ -213,8 +217,8 @@ class SchedulerNode:
             except Exception as e:
                 self.log.error(f"[SCHEDULER] Exception in main loop: {e}")
 
-            # Sleep 5 seconds to ensure we hit the 1-minute window reliably
-            time.sleep(5.0)
+            # Sleep .25 seconds to ensure we hit the 1-second window reliably
+            time.sleep(0.25)
 
     def stop(self):
         self.running = False
