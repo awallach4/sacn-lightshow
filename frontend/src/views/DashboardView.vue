@@ -518,7 +518,12 @@ useSeoMeta({
         </UPageCard>
 
         <!-- Show Control -->
-        <UPageCard title="Show Control" variant="subtle" class="items-start">
+        <UPageCard
+          title="Show Control"
+          variant="subtle"
+          class="items-start min-w-0"
+          :ui="{ root: 'min-w-0', container: 'min-w-0', body: 'min-w-0' }"
+        >
           <div class="w-full flex flex-row justify-between gap-3">
             <USelect
               v-model="selected_playlist"
@@ -574,16 +579,16 @@ useSeoMeta({
           </div>
 
           <div
-            class="w-full rounded-lg border border-neutral-800 bg-neutral-950 h-50 overflow-hidden"
+            class="w-full min-w-0 rounded-lg border border-neutral-800 bg-neutral-950 h-50 overflow-hidden"
           >
             <div
-              class="flex items-center justify-between px-3 pb-0 bg-neutral-900 border-b border-neutral-800 text-xs font-mono"
+              class="flex items-center justify-between gap-2 px-3 pb-0 bg-neutral-900 border-b border-neutral-800 text-xs font-mono min-w-0"
             >
-              <div class="flex items-center gap-3 text-neutral-400 my-1">
+              <div class="flex items-center gap-3 text-neutral-400 my-1 shrink-0">
                 <span class="w-8 font-semibold text-neutral-300">TRACK</span>
                 <span class="font-semibold text-neutral-300">LABEL</span>
               </div>
-              <span class="text-[11px] text-neutral-400 truncate max-w-[50%]">
+              <span class="text-[11px] text-neutral-400 truncate min-w-0 max-w-[50%]">
                 {{ activePsdPlaylist || 'No Playlist' }}
               </span>
             </div>
@@ -591,20 +596,20 @@ useSeoMeta({
             <div
               ref="psdContainerRef"
               :class="[
-                'max-h-44 divide-y divide-neutral-900 font-mono text-xs',
+                'max-h-44 divide-y divide-neutral-900 font-mono text-xs min-w-0',
                 isShowRunning ? 'overflow-y-hidden' : 'overflow-y-auto',
               ]"
             >
               <div
                 v-for="cue in psdCues"
                 :key="`${activePsdPlaylist}-${cue.cueNumber}-${cue.title}`"
-                class="flex items-center gap-3 px-3 py-1.5 transition-colors"
+                class="flex items-center gap-3 px-3 py-1.5 min-w-0 transition-colors"
                 :class="
                   cue.isLive ? 'bg-amber-400/15 text-amber-300 font-semibold' : 'text-neutral-200'
                 "
               >
                 <span class="w-8 shrink-0 tabular-nums opacity-80">{{ cue.cueNumber }}</span>
-                <span class="truncate grow">{{ cue.title }}</span>
+                <span class="truncate grow min-w-0">{{ cue.title }}</span>
                 <span
                   v-if="cue.isLive"
                   class="shrink-0 text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300"
