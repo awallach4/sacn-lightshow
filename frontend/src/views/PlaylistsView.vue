@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import JSONEditor from '@/components/JSONEditor.vue'
+import JSONEditor, { FieldSchema } from '@/components/JSONEditor.vue'
 import type { FormError } from '@nuxt/ui'
 import { useToast } from '@nuxt/ui/runtime/composables/useToast.js'
 import { useSeoMeta } from '@unhead/vue'
-import { reactive, ref, onMounted, useTemplateRef, onUnmounted } from 'vue'
+import { reactive, ref, onMounted, useTemplateRef, onUnmounted, computed } from 'vue'
 
 const state = reactive<{
   audio: File | null
@@ -23,6 +23,21 @@ const form = useTemplateRef('form')
 
 const isBackendConnected = ref<boolean>(true)
 const system_state = ref<string>('')
+
+const audioFiles = ref<string[]>([])
+const sequenceFiles = ref<string[]>([])
+
+const playlistSchema = computed<FieldSchema[]>(() => [
+  {
+    key: 'playlists',
+    label: 'Playlist Tracks',
+    path: 'playlists',
+    type: 'playlist_map',
+    options: playlists.value,
+    audioOptions: audioFiles.value,
+    sequenceOptions: sequenceFiles.value,
+  },
+])
 
 // Reset form helper
 const resetForm = () => {
@@ -77,8 +92,20 @@ const loadPlaylistConfig = async () => {
     const data = await res.json()
 
     const parsed = JSON.parse(data.content)
-    if (parsed.playlists) {
+    if (parsed?.playlists && typeof parsed.playlists === 'object') {
       playlists.value = Object.keys(parsed.playlists)
+
+      const audios = new Set<string>()
+      const sequences = new Set<string>()
+      for (const entries of Object.values(parsed.playlists)) {
+        if (!Array.isArray(entries)) continue
+        for (const track of entries) {
+          if (typeof track?.audio === 'string' && track.audio) audios.add(track.audio)
+          if (typeof track?.sequence === 'string' && track.sequence) sequences.add(track.sequence)
+        }
+      }
+      audioFiles.value = Array.from(audios)
+      sequenceFiles.value = Array.from(sequences)
     }
   } catch {
     // Quiet handling when dev server is offline
@@ -89,6 +116,7 @@ const loadPlaylistConfig = async () => {
 // Form Submit Handler with Loading State
 const onSubmit = async () => {
   isUploading.value = true
+  editing.value = false
 
   if (system_state.value !== 'OFF') {
     toast.add({
@@ -187,7 +215,7 @@ useSeoMeta({
       ref="form"
       :validate="validate"
       :state="state"
-      class="space-y-4 max-w-lg mx-auto mb-24"
+      class="space-y-4 max-w-lg mx-auto"
       :disabled="system_state !== 'OFF' || isBackendConnected === false"
       @submit="onSubmit"
       @error="onError"
@@ -245,21 +273,34 @@ useSeoMeta({
         >
           Clear
         </UButton>
-
-        <UButton
-          label="Edit playlist.json"
-          color="neutral"
-          :disabled="system_state !== 'OFF' || isBackendConnected === false"
-          @click="editing = true"
-        />
       </div>
-
-      <JSONEditor
-        v-model:open="editing"
-        title="Edit playlist.json"
-        endpoint="/api/config/playlist"
-        @saved="loadPlaylistConfig"
-      />
     </UForm>
+
+    <UCollapsible v-model:open="editing" class="max-w-5xl mx-auto mb-16 space-y-3">
+      <UButton
+        type="button"
+        color="neutral"
+        variant="subtle"
+        trailing-icon="i-lucide-chevron-down"
+        :disabled="system_state !== 'OFF' || isBackendConnected === false || isUploading === true"
+      >
+        {{ editing ? 'Hide playlist.json Editor' : 'Edit playlist.json' }}
+      </UButton>
+
+      <template #content>
+        <div class="p-4 rounded-lg border border-neutral-800 bg-neutral-900/40">
+          <JSONEditor
+            endpoint="/api/config/playlist"
+            :schema="playlistSchema"
+            :active-tab="editing ? 'playlist' : ''"
+            tab-key="playlist"
+            :disabled="
+              system_state !== 'OFF' || isBackendConnected === false || isUploading === true
+            "
+            @saved="loadPlaylistConfig"
+          />
+        </div>
+      </template>
+    </UCollapsible>
   </UPage>
 </template>
