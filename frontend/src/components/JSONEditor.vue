@@ -17,6 +17,7 @@ export interface FieldSchema {
 
 interface ScheduleRow {
   id: number
+  schedule: string
   day: string
   time: Time
   target: string
@@ -79,6 +80,54 @@ const booleanItems = [
   { label: 'false', value: false },
 ]
 
+// Schedule state
+const scheduleNames = ref<string[]>([])
+const newScheduleName = ref('')
+const deletedScheduleNames = ref<Set<string>>(new Set())
+const knownScheduleKeys = ref<Set<string>>(new Set())
+
+function deleteSchedule(name: string) {
+  if (confirm(`Are you sure you want to delete schedule ${name}?`)) {
+    const nextDeleted = new Set(deletedScheduleNames.value)
+    nextDeleted.add(name)
+    deletedScheduleNames.value = nextDeleted
+
+    scheduleNames.value = scheduleNames.value.filter((n) => n !== name)
+    scheduleRows.value = scheduleRows.value.filter((r) => r.schedule !== name)
+  }
+}
+
+function syncScheduleNames(seedNames: string[] = [], rows: ScheduleRow[] = []) {
+  const names = new Set<string>()
+  for (const name of seedNames) {
+    const trimmed = name.trim()
+    if (trimmed && !deletedScheduleNames.value.has(trimmed)) names.add(trimmed)
+  }
+  for (const name of scheduleNames.value) {
+    const trimmed = name.trim()
+    if (trimmed && !deletedScheduleNames.value.has(trimmed)) names.add(trimmed)
+  }
+  for (const row of rows) {
+    const trimmed = row.schedule.trim()
+    if (trimmed && !deletedScheduleNames.value.has(trimmed)) names.add(trimmed)
+  }
+  scheduleNames.value = Array.from(names)
+}
+
+function createSchedule(field: FieldSchema) {
+  const name = newScheduleName.value.trim()
+  if (!name) return
+  const nextDeleted = new Set(deletedScheduleNames.value)
+  nextDeleted.delete(name)
+  deletedScheduleNames.value = nextDeleted
+  if (!scheduleNames.value.includes(name)) {
+    scheduleNames.value = [...scheduleNames.value, name]
+  }
+  newScheduleName.value = ''
+  addScheduleRow(field, name)
+}
+
+// Playlist state
 const playlistNames = ref<string[]>([])
 const newPlaylistName = ref('')
 const deletedPlaylistNames = ref<Set<string>>(new Set())
@@ -126,6 +175,7 @@ function createPlaylist(field: FieldSchema) {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function getAtPath(obj: any, path: string): any {
+  if (!path) return obj
   return path
     .split('.')
     .reduce((cur, part) => (cur && typeof cur === 'object' ? cur[part] : undefined), obj)
@@ -133,6 +183,13 @@ function getAtPath(obj: any, path: string): any {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function setAtPath(obj: any, path: string, value: any): void {
+  if (!path) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      for (const k of Object.keys(obj)) delete obj[k]
+      Object.assign(obj, value)
+    }
+    return
+  }
   const parts = path.split('.')
   let cur = obj
   for (let i = 0; i < parts.length - 1; i++) {
@@ -142,6 +199,65 @@ function setAtPath(obj: any, path: string, value: any): void {
     cur = cur[parts[i]]
   }
   cur[parts[parts.length - 1]] = value
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function resolveScheduleRoot(parsed: Record<string, any>, path: string): Record<string, any> {
+  if (!path) return parsed
+  const atPath = getAtPath(parsed, path)
+  // Support files where schedule names ("show", "static", "schedule") live at the JSON root
+  if (
+    path === 'schedule' &&
+    parsed &&
+    typeof parsed === 'object' &&
+    ('show' in parsed || 'static' in parsed) &&
+    (!atPath || (typeof atPath === 'object' && Object.keys(atPath).length === 0))
+  ) {
+    return parsed
+  }
+  return atPath && typeof atPath === 'object' ? atPath : {}
+}
+
+function writeScheduleRoot(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  compiled: Record<string, any>,
+  path: string,
+  schedulesObj: Record<string, Record<string, Record<string, string>>>,
+): void {
+  if (!path) {
+    setAtPath(compiled, '', schedulesObj)
+    return
+  }
+
+  const atPath = getAtPath(compiled, path)
+  const usesTopLevelRoot =
+    path === 'schedule' &&
+    compiled &&
+    typeof compiled === 'object' &&
+    ('show' in compiled ||
+      'static' in compiled ||
+      Array.from(knownScheduleKeys.value).some((k) => k in compiled))
+
+  if (usesTopLevelRoot) {
+    for (const key of knownScheduleKeys.value) {
+      if (!Object.prototype.hasOwnProperty.call(schedulesObj, key)) {
+        delete compiled[key]
+      }
+    }
+    Object.assign(compiled, schedulesObj)
+    knownScheduleKeys.value = new Set(Object.keys(schedulesObj))
+    return
+  }
+
+  if (atPath && typeof atPath === 'object' && !Array.isArray(atPath)) {
+    for (const key of Object.keys(atPath)) {
+      if (!Object.prototype.hasOwnProperty.call(schedulesObj, key)) {
+        delete atPath[key]
+      }
+    }
+  }
+  setAtPath(compiled, path, schedulesObj)
+  knownScheduleKeys.value = new Set(Object.keys(schedulesObj))
 }
 
 const AUDIO_PREFIX = 'showfiles/music/'
@@ -181,17 +297,20 @@ function populateFromJson(jsonText: string) {
   const nextPlaylistRows: PlaylistTrackRow[] = []
 
   for (const field of props.schema) {
-    const val = getAtPath(parsed, field.path)
-
     if (field.type === 'schedule_map') {
-      if (val && typeof val === 'object') {
-        for (const [day, entries] of Object.entries(val)) {
+      const schedRoot = resolveScheduleRoot(parsed, field.path)
+      const parsedScheduleKeys: string[] = []
+      for (const [scheduleName, dayMap] of Object.entries(schedRoot)) {
+        parsedScheduleKeys.push(scheduleName)
+        if (!dayMap || typeof dayMap !== 'object') continue
+        for (const [day, entries] of Object.entries(dayMap as Record<string, unknown>)) {
           if (!entries || typeof entries !== 'object') continue
           for (const [timeKey, target] of Object.entries(entries as Record<string, unknown>)) {
             if (typeof target !== 'string') continue
             const padded = timeKey.length === 4 ? `${timeKey}00` : timeKey
             nextScheduleRows.push({
               id: rowCounter++,
+              schedule: scheduleName,
               day,
               time: makeTime(
                 Number.parseInt(padded.slice(0, 2), 10) || 0,
@@ -203,7 +322,10 @@ function populateFromJson(jsonText: string) {
           }
         }
       }
+      knownScheduleKeys.value = new Set(parsedScheduleKeys)
+      syncScheduleNames(parsedScheduleKeys, nextScheduleRows)
     } else if (field.type === 'playlist_map') {
+      const val = getAtPath(parsed, field.path)
       if (val && typeof val === 'object') {
         for (const [playlistName, entries] of Object.entries(val)) {
           if (!Array.isArray(entries)) continue
@@ -225,11 +347,10 @@ function populateFromJson(jsonText: string) {
           }
         }
       }
+      syncPlaylistNames(field.options ?? [], nextPlaylistRows)
     } else {
-      nextForm[field.key] = val
+      nextForm[field.key] = getAtPath(parsed, field.path)
     }
-
-    syncPlaylistNames(field.options ?? [], nextPlaylistRows)
   }
 
   formData.value = nextForm
@@ -242,8 +363,11 @@ function validateFormAndRows(schedRows: ScheduleRow[], plRows: PlaylistTrackRow[
     const row = schedRows[i]
     const rowNum = i + 1
 
+    if (!row.schedule.trim()) {
+      throw new Error(`Schedule row ${rowNum}: Schedule name is required.`)
+    }
     if (!row.day) {
-      throw new Error(`Schedule row ${rowNum}: Day is required.`)
+      throw new Error(`Schedule row ${rowNum} (${row.schedule}): Day is required.`)
     }
     if (
       !row.time ||
@@ -251,10 +375,12 @@ function validateFormAndRows(schedRows: ScheduleRow[], plRows: PlaylistTrackRow[
       typeof row.time.minute !== 'number' ||
       typeof row.time.second !== 'number'
     ) {
-      throw new Error(`Schedule row ${rowNum} (${row.day}): Time is required.`)
+      throw new Error(`Schedule row ${rowNum} (${row.schedule} / ${row.day}): Time is required.`)
     }
     if (!row.target) {
-      throw new Error(`Schedule row ${rowNum} (${row.day}): Action/target is required.`)
+      throw new Error(
+        `Schedule row ${rowNum} (${row.schedule} / ${row.day}): Action/target is required.`,
+      )
     }
   }
 
@@ -306,16 +432,25 @@ function compileToJsonString(): string {
 
   for (const field of props.schema) {
     if (field.type === 'schedule_map') {
-      const matrix: Record<string, Record<string, string>> = {}
+      const schedulesObj: Record<string, Record<string, Record<string, string>>> = {}
+      for (const schedName of scheduleNames.value) {
+        const trimmed = schedName.trim()
+        if (trimmed && !deletedScheduleNames.value.has(trimmed)) {
+          schedulesObj[trimmed] ??= {}
+        }
+      }
       for (const row of scheduleRows.value) {
+        const trimmed = row.schedule.trim()
+        if (!trimmed || deletedScheduleNames.value.has(trimmed)) continue
         const hhmmss = fromTimeValue(row.time)
         if (!/^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$/.test(hhmmss)) {
-          throw new Error(`Invalid HHMMSS timestamp "${hhmmss}" on ${row.day}.`)
+          throw new Error(`Invalid HHMMSS timestamp "${hhmmss}" on ${trimmed} (${row.day}).`)
         }
-        matrix[row.day] ??= {}
-        matrix[row.day][hhmmss] = row.target
+        schedulesObj[trimmed] ??= {}
+        schedulesObj[trimmed][row.day] ??= {}
+        schedulesObj[trimmed][row.day][hhmmss] = row.target
       }
-      setAtPath(compiled, field.path, matrix)
+      writeScheduleRoot(compiled, field.path, schedulesObj)
     } else if (field.type === 'playlist_map') {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const playlistsObj: Record<string, any[]> = {}
@@ -408,11 +543,18 @@ async function handleSubmit() {
   }
 }
 
-function addScheduleRow(field: FieldSchema) {
+function addScheduleRow(field: FieldSchema, scheduleName?: string) {
+  const targetSchedule = scheduleName ?? scheduleNames.value[0] ?? 'show'
+
+  if (!scheduleNames.value.includes(targetSchedule)) {
+    scheduleNames.value = [...scheduleNames.value, targetSchedule]
+  }
+
   scheduleRows.value = [
     ...scheduleRows.value,
     {
       id: rowCounter++,
+      schedule: targetSchedule,
       day: field.dayOptions?.[0] ?? 'all',
       time: new Time(1, 0, 0),
       target: field.targetOptions?.[0] ?? 'ON',
@@ -720,7 +862,7 @@ watch(rawMode, (isRaw) => {
                       :disabled="disabled"
                       @click.stop="deletePlaylist(plName)"
                     >
-                      Delete
+                      Delete Playlist
                     </UButton>
                   </div>
                 </div>
@@ -880,48 +1022,113 @@ watch(rawMode, (isRaw) => {
         <template v-for="field in schema" :key="`map-${field.key}`">
           <div
             v-if="field.type === 'schedule_map'"
-            class="p-3 rounded-lg border border-neutral-800 bg-neutral-900/40 space-y-2"
+            class="p-3 rounded-lg border border-neutral-800 bg-neutral-900/40 space-y-4"
           >
-            <div class="flex items-center justify-between">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="text-sm font-medium">{{ field.label }}</span>
-              <UButton type="button" size="xs" :disabled="disabled" @click="addScheduleRow(field)">
-                + Add Event
-              </UButton>
+
+              <div class="flex items-center gap-2">
+                <UInput
+                  v-model="newScheduleName"
+                  size="xs"
+                  placeholder="New schedule name"
+                  :disabled="disabled"
+                  @keydown.enter.prevent="createSchedule(field)"
+                />
+                <UButton
+                  type="button"
+                  size="xs"
+                  :disabled="disabled || !newScheduleName.trim()"
+                  @click="createSchedule(field)"
+                >
+                  + New Schedule
+                </UButton>
+              </div>
             </div>
 
-            <div
-              v-for="row in scheduleRows"
-              :key="row.id"
-              class="flex flex-wrap items-center gap-2 py-1.5 border-b border-neutral-800/70 last:border-b-0"
+            <UCollapsible
+              v-for="schedName in scheduleNames"
+              :key="schedName"
+              :default-open="true"
+              class="rounded-lg border border-neutral-800 bg-neutral-950/50 p-3 space-y-3"
             >
-              <USelect
-                :model-value="row.day"
-                :items="field.dayOptions ?? []"
-                :disabled="disabled"
-                class="w-32"
-                @update:model-value="(val) => updateScheduleRow(row.id, { day: String(val ?? '') })"
-              />
-              <UInputTime v-model="row.time" granularity="second" :disabled="disabled" />
-              <USelect
-                :model-value="row.target"
-                :items="field.targetOptions ?? []"
-                :disabled="disabled"
-                class="w-40"
-                @update:model-value="
-                  (val) => updateScheduleRow(row.id, { target: String(val ?? '') })
-                "
-              />
-              <UButton
-                type="button"
-                color="error"
-                variant="ghost"
-                size="xs"
-                :disabled="disabled"
-                @click="removeScheduleRow(row.id)"
-              >
-                Remove
-              </UButton>
-            </div>
+              <template #default="{ open }">
+                <div class="flex items-center justify-between gap-2">
+                  <UButton
+                    type="button"
+                    color="neutral"
+                    variant="ghost"
+                    :trailing-icon="open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+                    class="font-medium justify-start px-1"
+                  >
+                    {{ schedName }}
+                  </UButton>
+
+                  <div class="flex items-center gap-2" @click.stop>
+                    <UButton
+                      type="button"
+                      size="xs"
+                      variant="soft"
+                      :disabled="disabled"
+                      @click.stop="addScheduleRow(field, schedName)"
+                    >
+                      + Add Event
+                    </UButton>
+
+                    <UButton
+                      type="button"
+                      size="xs"
+                      color="error"
+                      variant="ghost"
+                      :disabled="disabled"
+                      @click.stop="deleteSchedule(schedName)"
+                    >
+                      Delete Schedule
+                    </UButton>
+                  </div>
+                </div>
+              </template>
+
+              <template #content>
+                <div class="space-y-2 pt-2">
+                  <div
+                    v-for="row in scheduleRows.filter((r) => r.schedule === schedName)"
+                    :key="row.id"
+                    class="flex flex-wrap items-center gap-2 py-1.5 border-b border-neutral-800/70 last:border-b-0"
+                  >
+                    <USelect
+                      :model-value="row.day"
+                      :items="field.dayOptions ?? []"
+                      :disabled="disabled"
+                      class="w-32"
+                      @update:model-value="
+                        (val) => updateScheduleRow(row.id, { day: String(val ?? '') })
+                      "
+                    />
+                    <UInputTime v-model="row.time" granularity="second" :disabled="disabled" />
+                    <USelect
+                      :model-value="row.target"
+                      :items="field.targetOptions ?? []"
+                      :disabled="disabled"
+                      class="w-40"
+                      @update:model-value="
+                        (val) => updateScheduleRow(row.id, { target: String(val ?? '') })
+                      "
+                    />
+                    <UButton
+                      type="button"
+                      color="error"
+                      variant="ghost"
+                      size="xs"
+                      :disabled="disabled"
+                      @click="removeScheduleRow(row.id)"
+                    >
+                      Remove
+                    </UButton>
+                  </div>
+                </div>
+              </template>
+            </UCollapsible>
           </div>
         </template>
       </div>
