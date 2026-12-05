@@ -1,9 +1,23 @@
 <script setup lang="ts">
 import { useToast } from '@nuxt/ui/runtime/composables/useToast.js'
 import { useSeoMeta } from '@unhead/vue'
-import { ref, reactive, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 
 const toast = useToast()
+
+interface PlaylistTrackItem {
+  title?: string
+  audio?: string
+  sequence?: string
+}
+
+interface PsdCueRow {
+  cueNumber: number
+  title: string
+  isLive: boolean
+  isNext: boolean
+  isPast: boolean
+}
 
 // Telemetry State
 const cpu_usage = ref<number>(0)
@@ -41,6 +55,79 @@ const isNodeRestarting = reactive<Record<string, boolean>>({})
 
 const selected_playlist = ref<string>('')
 const playlists = ref<string[]>([])
+const playlistTracksMap = ref<Record<string, PlaylistTrackItem[]>>({})
+const psdContainerRef = ref<HTMLElement | null>(null)
+
+const isShowRunning = computed(() => system_state.value === 'SHOW_RUNNING')
+
+const activePsdPlaylist = computed(() => {
+  if (isShowRunning.value && current_song.value) {
+    const selectedTracks = playlistTracksMap.value[selected_playlist.value] ?? []
+    if (selectedTracks.some((t) => (t.title ?? '') === current_song.value)) {
+      return selected_playlist.value
+    }
+    const matched = Object.entries(playlistTracksMap.value).find(([, tracks]) =>
+      tracks.some((t) => (t.title ?? '') === current_song.value),
+    )
+    if (matched) return matched[0]
+  }
+  return selected_playlist.value
+})
+
+const baseCues = computed(() => {
+  const tracks = playlistTracksMap.value[activePsdPlaylist.value] ?? []
+  return tracks.map((track, idx) => ({
+    cueNumber: idx + 1,
+    title: track.title?.trim() || `Track ${idx + 1}`,
+  }))
+})
+
+const liveSourceIndex = computed(() => {
+  if (!isShowRunning.value || !current_song.value) return -1
+  return baseCues.value.findIndex((cue) => cue.title === current_song.value)
+})
+
+const nextSourceIndex = computed(() => {
+  if (!isShowRunning.value) return -1
+  if (next_song.value) {
+    const byName = baseCues.value.findIndex(
+      (cue, idx) => cue.title === next_song.value && idx !== liveSourceIndex.value,
+    )
+    if (byName !== -1) return byName
+  }
+  if (liveSourceIndex.value >= 0 && liveSourceIndex.value + 1 < baseCues.value.length) {
+    return liveSourceIndex.value + 1
+  }
+  return -1
+})
+
+const psdCues = computed<PsdCueRow[]>(() => {
+  const cues = baseCues.value
+  const liveIdx = liveSourceIndex.value
+  const nextIdx = nextSourceIndex.value
+
+  const visibleCues = isShowRunning.value && liveIdx >= 0 ? cues.slice(liveIdx) : cues
+
+  return visibleCues.map((cue) => {
+    const origIdx = cue.cueNumber - 1
+    return {
+      cueNumber: cue.cueNumber,
+      title: cue.title,
+      isLive: isShowRunning.value && origIdx === liveIdx,
+      isNext: isShowRunning.value && origIdx === nextIdx,
+      isPast: false,
+    }
+  })
+})
+
+watch([liveSourceIndex, activePsdPlaylist, isShowRunning], async ([idx, , running]) => {
+  if (running && idx >= 0) {
+    await nextTick()
+    if (psdContainerRef.value) {
+      psdContainerRef.value.scrollTop = 0
+    }
+  }
+})
 
 // Log Viewer State
 const logNodes = [
@@ -75,9 +162,12 @@ const loadPlaylistConfig = async () => {
     const data = await res.json()
 
     const parsed = JSON.parse(data.content)
-    if (parsed.playlists) {
+    if (parsed.playlists && typeof parsed.playlists === 'object') {
+      playlistTracksMap.value = parsed.playlists
       playlists.value = Object.keys(parsed.playlists)
-      selected_playlist.value = playlists.value[0] || ''
+      if (!selected_playlist.value || !playlists.value.includes(selected_playlist.value)) {
+        selected_playlist.value = playlists.value[0] || ''
+      }
     }
   } catch {
     toast.add({ title: 'Error', description: 'Failed to fetch playlist.json', color: 'error' })
@@ -427,8 +517,8 @@ useSeoMeta({
           </div>
         </UPageCard>
 
-        <!-- Show Macros -->
-        <UPageCard title="Show Macros" variant="subtle" class="items-start">
+        <!-- Show Control -->
+        <UPageCard title="Show Control" variant="subtle" class="items-start">
           <div class="w-full flex flex-row justify-between gap-3">
             <USelect
               v-model="selected_playlist"
@@ -436,48 +526,103 @@ useSeoMeta({
               placeholder="Select a Playlist"
               class="w-full"
               color="neutral"
-              :disabled="system_state === 'SHOW_RUNNING' || system_state === 'PANIC'"
+              :disabled="
+                !isBackendConnected || system_state === 'SHOW_RUNNING' || system_state === 'PANIC'
+              "
             />
             <UButton
               icon="i-lucide-rotate-cw"
-              :disabled="!isBackendConnected"
+              :disabled="
+                !isBackendConnected || system_state === 'SHOW_RUNNING' || system_state === 'PANIC'
+              "
               variant="outline"
               color="neutral"
               class="px-2"
               @click="loadPlaylistConfig()"
             />
           </div>
-          <UButton
-            class="justify-center text-neutral-900 h-8"
-            :loading="isMacroLoading.start_show"
-            :disabled="system_state === 'SHOW_RUNNING' || system_state === 'PANIC'"
-            @click="startShow()"
-          >
-            Start Show
-          </UButton>
+          <div class="flex flex-wrap gap-4">
+            <UButton
+              class="justify-center text-neutral-900 h-8"
+              :loading="isMacroLoading.start_show"
+              :disabled="
+                !isBackendConnected || system_state === 'SHOW_RUNNING' || system_state === 'PANIC'
+              "
+              @click="startShow()"
+            >
+              Start Show
+            </UButton>
 
-          <UButton
-            color="info"
-            class="justify-center text-neutral-900 h-8"
-            :loading="isMacroLoading.all_on"
-            :disabled="system_state === 'PANIC'"
-            @click="sendMacro('all_on')"
-          >
-            All ON
-          </UButton>
-          <UButton
-            color="error"
-            class="justify-center text-neutral-900 h-8"
-            :loading="isMacroLoading.blackout"
-            :disabled="system_state === 'PANIC'"
-            @click="sendMacro('blackout')"
-          >
-            Blackout
-          </UButton>
+            <UButton
+              color="info"
+              class="justify-center text-neutral-900 h-8"
+              :loading="isMacroLoading.all_on"
+              :disabled="!isBackendConnected || system_state === 'PANIC'"
+              @click="sendMacro('all_on')"
+            >
+              All On
+            </UButton>
+            <UButton
+              color="error"
+              class="justify-center text-neutral-900 h-8"
+              :loading="isMacroLoading.blackout"
+              :disabled="!isBackendConnected || system_state === 'PANIC'"
+              @click="sendMacro('blackout')"
+            >
+              Blackout
+            </UButton>
+          </div>
 
-          <div class="flex flex-col gap-1">
-            <strong>Now Playing: {{ current_song || 'None' }}</strong>
-            <strong>Next Track: {{ next_song || 'None' }}</strong>
+          <div
+            class="w-full rounded-lg border border-neutral-800 bg-neutral-950 h-50 overflow-hidden"
+          >
+            <div
+              class="flex items-center justify-between px-3 pb-0 bg-neutral-900 border-b border-neutral-800 text-xs font-mono"
+            >
+              <div class="flex items-center gap-3 text-neutral-400 my-1">
+                <span class="w-8 font-semibold text-neutral-300">TRACK</span>
+                <span class="font-semibold text-neutral-300">LABEL</span>
+              </div>
+              <span class="text-[11px] text-neutral-400 truncate max-w-[50%]">
+                {{ activePsdPlaylist || 'No Playlist' }}
+              </span>
+            </div>
+
+            <div
+              ref="psdContainerRef"
+              :class="[
+                'max-h-44 divide-y divide-neutral-900 font-mono text-xs',
+                isShowRunning ? 'overflow-y-hidden' : 'overflow-y-auto',
+              ]"
+            >
+              <div
+                v-for="cue in psdCues"
+                :key="`${activePsdPlaylist}-${cue.cueNumber}-${cue.title}`"
+                class="flex items-center gap-3 px-3 py-1.5 transition-colors"
+                :class="
+                  cue.isLive ? 'bg-amber-400/15 text-amber-300 font-semibold' : 'text-neutral-200'
+                "
+              >
+                <span class="w-8 shrink-0 tabular-nums opacity-80">{{ cue.cueNumber }}</span>
+                <span class="truncate grow">{{ cue.title }}</span>
+                <span
+                  v-if="cue.isLive"
+                  class="shrink-0 text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300"
+                >
+                  Live
+                </span>
+                <span
+                  v-else-if="cue.isNext"
+                  class="shrink-0 text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-neutral-800/60 text-neutral-400"
+                >
+                  Next
+                </span>
+              </div>
+
+              <div v-if="!psdCues.length" class="px-3 py-4 text-center text-neutral-500">
+                No tracks loaded.
+              </div>
+            </div>
           </div>
         </UPageCard>
 
