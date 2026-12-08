@@ -27,6 +27,7 @@ sacn-lightshow/
 │   ├── dist/                     # Production frontend directory
 │   ├── public/                   # Icon and manifest files
 │   └── src/                      # Vue, CSS, and Typescript frontend files
+├── hardware/                     # Contains files related to my hardware setup, please feel free to use!
 ├── logs/                         # Output logs from each node
 ├── showfiles/
 │   ├── music/                    # Audio files for playback
@@ -249,7 +250,7 @@ Monitor the status of each backend node, trigger show macros, monitor the host's
 
 - Start Show - Begin playback of the playlist set in main_config.json.
 - Previous Track/Next Track - Immediately stop playback of the current track and start the Next/Previous track.
-- All ON - Stop all show playback and set all patched channels to ON.
+- All On - Stop all show playback and set all patched channels to ON.
 - Blackout - Stop all show playback and set all patched channels to OFF.
 
 ### Console
@@ -301,15 +302,17 @@ npm run build
 
 ## Playlists
 
-This is a playlist-based system, so everything related to the show is defined in playlist.json. Each track requires an audio file (.wav, .mp3, .aac, .aif, .ogg, or .flac) and a sequence file (.fseq). Other configureable properties include:
+This is a playlist-based system, so everything related to the show is defined in playlist.json. Each track requires an audio file (.wav, .mp3, .ogg, or .flac) and a sequence file (.fseq). Other configurable properties include:
 
 ```
 "playlist_name": [
   {
-    "title": ""                 # The title to display in the Vue app
-    "button_hold_s": 0.0        # How long to hold the final frame of the sequence (the 'button' cue)
-    "post_delay_s": 0.0         # How long to wait before playing the next track
-    "audio_offset_s": 0.0       # How much to shift audio vs lights (+ is later)
+    "title": "",                # The title to display in the Vue app
+    "audio": "",                # Path to audio file
+    "sequence": "",             # Path to sequence file
+    "button_hold_s": 0.0,       # How long to hold the final frame of the sequence (the 'button' cue)
+    "post_delay_s": 0.0,        # How long to wait before playing the next track (node spinup/down takes about 2 seconds, so plan accordingly)
+    "audio_offset_s": 0.0,      # How much to shift audio vs lights (+ is later)
     "light_speed": 1.0          # Speed multiplier for sequence playback
   }
 ]
@@ -322,61 +325,56 @@ The schedule is a list of times each day to run a command. This can be the name 
 ```
 {
   "schedule_name": {
+    "all": {
+      "163000": "ON"
+    },
+    "weekdays": {
+      "210000": "OFF"
+    },
+    "weekends": {
+      "220000": "OFF"
+    },
     "sunday": {
-      "1700": "Winter 2026",
-      "1800": "Winter 2026",
-      "1900": "Winter 2026",
-      "2000": "Winter 2026",
-      "2100": "ON",
-      "2230": "OFF"
+      "170000": "Winter 2026",
+      "180000": "Winter 2026",
+      "190000": "Winter 2026",
+      "200000": "Winter 2026"
     },
     "monday": {
-      "1700": "Winter 2026",
-      "1800": "Winter 2026",
-      "1900": "Winter 2026",
-      "2000": "Winter 2026",
-      "2100": "ON",
-      "2230": "OFF"
+      "170000": "Winter 2026",
+      "180000": "Winter 2026",
+      "190000": "Winter 2026",
+      "200000": "Winter 2026"
     },
     "tuesday": {
-      "1700": "Winter 2026",
-      "1800": "Winter 2026",
-      "1900": "Winter 2026",
-      "2000": "Winter 2026",
-      "2100": "ON",
-      "2230": "OFF"
+      "170000": "Winter 2026",
+      "180000": "Winter 2026",
+      "190000": "Winter 2026",
+      "200000": "Winter 2026"
     },
     "wednesday": {
-      "1700": "Winter 2026",
-      "1800": "Winter 2026",
-      "1900": "Winter 2026",
-      "2000": "Winter 2026",
-      "2100": "ON",
-      "2230": "OFF"
+      "170000": "Winter 2026",
+      "180000": "Winter 2026",
+      "190000": "Winter 2026",
+      "200000": "Winter 2026"
     },
     "thursday": {
-      "1700": "Winter 2026",
-      "1800": "Winter 2026",
-      "1900": "Winter 2026",
-      "2000": "Winter 2026",
-      "2100": "ON",
-      "2230": "OFF"
+      "170000": "Winter 2026",
+      "180000": "Winter 2026",
+      "190000": "Winter 2026",
+      "200000": "Winter 2026"
     },
     "friday": {
-      "1700": "Winter 2026",
-      "1800": "Winter 2026",
-      "1900": "Winter 2026",
-      "2000": "Winter 2026",
-      "2100": "ON",
-      "2230": "OFF"
+      "170000": "Winter 2026",
+      "180000": "Winter 2026",
+      "190000": "Winter 2026",
+      "200000": "Winter 2026"
     },
     "saturday": {
-      "1700": "Winter 2026",
-      "1800": "Winter 2026",
-      "1900": "Winter 2026",
-      "2000": "Winter 2026",
-      "2100": "ON",
-      "2230": "OFF"
+      "170000": "Winter 2026",
+      "180000": "Winter 2026",
+      "190000": "Winter 2026",
+      "200000": "Winter 2026"
     }
   }
 }
