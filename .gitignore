@@ -22,6 +22,7 @@ config/
 # Temporary
 .tmp/
 OldVersions/
+.history/
 
 # Logs
 logs/
