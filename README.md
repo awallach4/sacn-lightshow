@@ -2,6 +2,8 @@
 
 A lightweight lightshow system intended to run on a Raspberry Pi. Supports a web dashboard, scheduler, and multiple playlists and controls lights over sACN (E1.31).
 
+See more about the rationale and methodology of this project at [https://awallach-portfolio.netlify.app/engineering/lightshow](https://awallach-portfolio.netlify.app/engineering/lightshow)
+
 ## Features
 
 - **sACN / E1.31 Integration:** Native UDP multicast receiver with Highest Takes Precedence (HTP) merging and priority-based overrides.
